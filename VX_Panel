@@ -1,23 +1,23 @@
 --[[
-    VX_Panel.lua — GT3 Carbon Left-Side Tuning Panel (6 Tabs: Dynamics, Physics, Audio, Engine, Controls, Lights)
-    Version: 3.4.3
+    VX_UI.lua — GT3 Carbon Middle-Bottom Dashboard, Telemetry (F2), Diagnostics (F3) & Video Mode (F4/V)
+    Version: 3.4.2
+    - Video Mode hides VX HUD & all MainGUIHandler descendants except Pedals, Steering & VX_Panel
 ]]
 
 local VX = _G.VX
 if not VX or not VX.Framework then
-    error("[VX_Panel] Requires VX_Kernel")
+    error("[VX_UI] Requires VX_Kernel")
 end
 
-local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 
 local Module = VX.Framework.Module.new({
-    Name = "Panel",
-    Dependencies = { "Core", "Profiles", "Powertrain", "DriveSystem", "Chassis", "UI" },
-    Version = "3.4.3",
+    Name = "UI",
+    Dependencies = { "Core", "Profiles", "Powertrain", "DriveSystem", "Chassis", "VehicleState" },
+    Version = "3.4.2",
 })
 
 local GT3 = {
@@ -33,7 +33,19 @@ local GT3 = {
     muted      = Color3.fromRGB(140, 148, 168),
 }
 
-local TABS = { "Dynamics", "Physics", "Audio", "Engine", "Controls", "Lights" }
+local function _getSetting(path, fallback)
+    if _G.VX and type(_G.VX.getSetting) == "function" then
+        local v = _G.VX.getSetting(path)
+        if v ~= nil then return v end
+    end
+    return fallback
+end
+
+local function _setSetting(path, val)
+    if _G.VX and type(_G.VX.setSetting) == "function" then
+        _G.VX.setSetting(path, val)
+    end
+end
 
 local function _corner(parent, r)
     local c = Instance.new("UICorner")
@@ -42,33 +54,13 @@ local function _corner(parent, r)
     return c
 end
 
-local function _stroke(parent, col, trans, thickness)
+local function _stroke(parent, color, trans, thickness)
     local s = Instance.new("UIStroke")
-    s.Color = col or GT3.carbonLine
-    s.Transparency = trans or 0.38
+    s.Color = color or GT3.carbonLine
+    s.Transparency = trans or 0.35
     s.Thickness = thickness or 1
     s.Parent = parent
     return s
-end
-
-local function _deepCopy(t)
-    if type(t) ~= "table" then return t end
-    local c = {}
-    for k, v in pairs(t) do c[k] = _deepCopy(v) end
-    return c
-end
-
-local function _applySettingsTable(tbl, prefix)
-    for k, v in pairs(tbl) do
-        if k:sub(1, 1) ~= "_" then
-            local path = prefix and (prefix .. "." .. k) or k
-            if type(v) == "table" then
-                _applySettingsTable(v, path)
-            elseif _G.VX and type(_G.VX.setSetting) == "function" then
-                pcall(_G.VX.setSetting, path, v)
-            end
-        end
-    end
 end
 
 function Module:_trackConn(conn)
@@ -76,24 +68,7 @@ function Module:_trackConn(conn)
     return conn
 end
 
-function Module:_trackTabConn(conn)
-    if conn then table.insert(self._tabConns, conn) end
-    return conn
-end
-
-function Module:_clearTabConns()
-    for _, c in ipairs(self._tabConns) do
-        if typeof(c) == "RBXScriptConnection" then
-            c:Disconnect()
-        elseif type(c) == "table" and c.Disconnect then
-            c:Disconnect()
-        end
-    end
-    self._tabConns = {}
-end
-
 function Module:_clearConns()
-    self:_clearTabConns()
     for _, c in ipairs(self._conns) do
         if typeof(c) == "RBXScriptConnection" then
             c:Disconnect()
@@ -104,60 +79,23 @@ function Module:_clearConns()
     self._conns = {}
 end
 
-function Module:_getSpeed()
-    local handle = _G.VX.Authority and _G.VX.Authority:getHandle()
-    local velPart = handle and ((handle.root and handle.root.PrimaryPart) or handle.platform or handle.chassis or handle.seat)
-    if not velPart then return 0 end
-    local v = velPart.AssemblyLinearVelocity
-    return Vector3.new(v.X, 0, v.Z).Magnitude * 0.626
-end
-
-function Module:_formatNumber(path, value, schema)
-    local v = tonumber(value) or 0
-    if path == "horsepower" then
-        return string.format("%d HP", math.floor(v + 0.5))
-    elseif path == "masterVolume" or path == "engineBoost" then
-        return string.format("%d%%", math.floor(v * 100 + 0.5))
-    elseif path == "pitchOffset" then
-        return string.format("%+d%%", math.floor(v * 100 + 0.5))
-    elseif path == "chaseCameraDistance" then
-        return string.format("%d st", math.floor(v + 0.5))
-    elseif path == "topSpeed" or path == "lightSpeed" or (schema and schema.step and schema.step >= 1) then
-        return string.format("%d", math.floor(v + 0.5))
-    elseif path == "frontGrip" or path == "rearGrip" then
-        return string.format("%.2f", v)
-    elseif path == "brakeSpeed" or path == "brakingPower" or path == "chaseCameraRoll" then
-        return string.format("%.1f", v)
-    elseif path == "turboCustomMultiplier" then
-        return string.format("%.1fx", v)
-    elseif schema and schema.unit then
-        return string.format("%.2f%s", v, schema.unit)
-    end
-    return string.format("%.2f", v)
-end
-
-function Module:_prettyName(key)
-    local s = key:gsub("(%u)", " %1"):gsub("^%s+", "")
-    return s:sub(1, 1):upper() .. s:sub(2)
-end
-
 function Module:Construct()
     self._conns = {}
-    self._tabConns = {}
     self._gui = nil
-    self._panel = nil
-    self._toggleBtn = nil
-    self._scroll = nil
-    self._sysInfoLbl = nil
-    self._isOpen = false
-    self._activeTab = "Dynamics"
-    self._tabBtns = {}
-    self._profileCards = {}
-    self._rowUpdaters = {}
-    self._presets = {}
-    self._slideInSound = nil
-    self._slideOutSound = nil
-    self._lastSysUpdate = 0
+    self._dash = nil
+    self._notifContainer = nil
+    self._telFrame = nil
+    self._diagFrame = nil
+    self._shiftLeds = {}
+    self._telLabels = {}
+    self._diagLabels = {}
+    self._hiddenGuis = {}
+    self._hiddenGuiObjs = {}
+    self._diagOpen = false
+    self._lastDiagUpdate = 0
+    self._lastAbsCount = 0
+    self._lastAbsTime = 0
+    self._videoMode = false
 end
 
 function Module:Init(deps)
@@ -166,872 +104,737 @@ function Module:Init(deps)
     self.powertrain = deps.Powertrain
     self.drive = deps.DriveSystem
     self.chassis = deps.Chassis
-    self.ui = deps.UI
-    _G.VX.Panel = self
+    self.state = deps.VehicleState
+    _G.VX.UI = self
 end
 
 function Module:Start()
-    self:_createSounds()
-    self:_createPanel()
+    self:_createGui()
 
-    if _G.VX.getSetting and _G.VX.getSetting("videoMode") == true then
-        self:setHidden(true)
-    end
-
-    self:_trackConn(_G.VX.bus:on("settings.changed", function(evt)
-        if evt and evt.path and self._rowUpdaters[evt.path] then
-            pcall(self._rowUpdaters[evt.path])
+    self:_trackConn(_G.VX.bus:on("vehicle.stateChanged", function(evt)
+        if not evt then return end
+        if evt.to == "Ready" then
+            local prof = self.profiles:current()
+            self:notify("GT3 TELEMETRY", (prof and prof.name or "Engine") .. " Online", GT3.amber, 2.4)
+        elseif evt.to == "Disabled" then
+            if self._dash then self._dash.Visible = false end
         end
     end))
 
-    self:_trackConn(_G.VX.bus:on("profiles.changed", function()
-        self:_refreshProfileCards()
+    self:_trackConn(_G.VX.bus:on("vehicle.shift", function(evt)
+        if self._gearBox then
+            local col = (evt and evt.emergency) and GT3.crimson or GT3.amber
+            self._gearBox.BackgroundColor3 = col
+            self._gearLbl.TextColor3 = GT3.carbonDeep
+            TweenService:Create(self._gearBox, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                BackgroundColor3 = GT3.carbon,
+            }):Play()
+            TweenService:Create(self._gearLbl, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                TextColor3 = GT3.amber,
+            }):Play()
+        end
+    end))
+
+    self:_trackConn(_G.VX.bus:on("vehicle.launchStart", function(evt)
+        local target = evt and evt.target or 6500
+        self:notify("LAUNCH CONTROL", string.format("Armed @ %d RPM", target), GT3.amber, 1.8)
+    end))
+
+    self:_trackConn(_G.VX.bus:on("vehicle.launchRelease", function(evt)
+        if evt and evt.quality then
+            local q = string.upper(tostring(evt.quality))
+            local col = (q == "PERFECT") and GT3.green or ((q == "GOOD") and GT3.cyan or GT3.crimson)
+            self:notify("LAUNCH RELEASE", q .. " LAUNCH", col, 2.2)
+        end
+    end))
+
+    self:_trackConn(_G.VX.bus:on("profiles.changed", function(evt)
+        if evt and evt.profile then
+            self:notify("ENGINE PROFILE", evt.profile.name, GT3.cyan, 2.0)
+        end
+    end))
+
+    self:_trackConn(_G.VX.bus:on("settings.changed", function(evt)
+        if not evt then return end
+        if evt.path == "physics.telemetryHud" and self._telFrame then
+            self._telFrame.Visible = (evt.new == true) and not self._videoMode
+        elseif evt.path == "videoMode" then
+            if evt.new == true then
+                self:_enterVideoMode()
+            else
+                self:_exitVideoMode()
+            end
+        end
     end))
 
     self:_trackConn(UserInputService.InputBegan:Connect(function(input, gp)
         if gp then return end
-        if input.KeyCode == Enum.KeyCode.F5 then
-            self:toggle()
+        if input.KeyCode == Enum.KeyCode.F2 then
+            self:toggleTelemetry()
+        elseif input.KeyCode == Enum.KeyCode.F3 then
+            self:toggleDiagnostics()
+        elseif input.KeyCode == Enum.KeyCode.F4 then
+            self:toggleVideoMode()
         end
     end))
 
-    self:_trackConn(RunService.Heartbeat:Connect(function()
-        if self._isOpen and self._activeTab == "Lights" and self._sysInfoLbl then
-            local now = os.clock()
-            if now - self._lastSysUpdate >= 0.3 then
-                self._lastSysUpdate = now
-                self:_refreshStatusCard()
-            end
-        end
+    self:_trackConn(RunService.RenderStepped:Connect(function()
+        self:_update()
     end))
-
-    print("[VX] Panel ready (GT3 Carbon)")
 end
 
-function Module:_createSounds()
-    local pg = Players.LocalPlayer and Players.LocalPlayer:WaitForChild("PlayerGui", 3)
-    if not pg then return end
-    local function make(name, id)
-        local old = pg:FindFirstChild(name)
-        if old then old:Destroy() end
-        local s = Instance.new("Sound")
-        s.Name = name
-        s.SoundId = "rbxassetid://" .. id
-        s.Volume = 0.8
-        s.Parent = pg
-        return s
-    end
-    pcall(function()
-        self._slideInSound = make("VX_PanelSlideIn", "139821129588664")
-        self._slideOutSound = make("VX_PanelSlideOut", "77985512666301")
-    end)
-end
-
-function Module:setHidden(hidden)
-    if self._gui then
-        self._gui.Enabled = not hidden
-    end
-end
-
-function Module:isOpen()
-    return self._isOpen
-end
-
-function Module:_refreshAllRows()
-    for _, fn in pairs(self._rowUpdaters) do
-        pcall(fn)
-    end
-    self:_refreshProfileCards()
-end
-
-function Module:_refreshProfileCards()
-    local activeIdx = self.profiles:getCurrentIndex()
-    for idx, card in pairs(self._profileCards) do
-        if card and card.btn and card.btn.Parent then
-            local sel = (idx == activeIdx)
-            card.btn.BackgroundColor3 = sel and GT3.amber or GT3.carbonCard
-            card.nameLbl.TextColor3 = sel and GT3.carbonDeep or GT3.text
-            card.subLbl.TextColor3 = sel and GT3.carbonDeep or GT3.muted
-        end
-    end
-end
-
-function Module:_refreshStatusCard()
-    if not self._sysInfoLbl or not self._sysInfoLbl.Parent then return end
-    local vs = _G.VX.Modules and _G.VX.Modules.VehicleState
-    local st = vs and vs:getVehicleState() or "Unknown"
-    local spd = self:_getSpeed()
-    local prof = self.profiles:current()
-    local rpm = self.powertrain:getRPM() or 0
-    local gear = self.powertrain:getGear() or 1
-    local gearStr = (gear == -1) and "R" or ((gear == 0) and "N" or tostring(gear))
-    local hp = (self.drive and self.drive.getHorsepower and self.drive:getHorsepower()) or 0
-    local hpMode = (_G.VX.getSetting and _G.VX.getSetting("customHorsepower")) and "Custom" or "Auto"
-
-    self._sysInfoLbl.Text = string.format(
-        "Kernel v%s  |  State: %s\nSpeed: %.0f MPH  |  RPM: %d  |  Gear: %s\nPower: %d HP (%s)  |  Profile: %s",
-        tostring(_G.VX.Version), st, spd, math.floor(rpm), gearStr, math.floor(hp + 0.5), hpMode, prof and prof.name or "Default"
-    )
-end
-
-function Module:_savePreset(name)
-    if type(_G.VX.settings) ~= "table" then return false end
-    local copy = _deepCopy(_G.VX.settings)
-    self._presets[name] = copy
-    if type(writefile) == "function" then
-        pcall(function()
-            writefile("VX_GT3_Preset_" .. name .. ".json", HttpService:JSONEncode(copy))
-        end)
-    end
-    return true
-end
-
-function Module:_loadPreset(name)
-    local data = self._presets[name]
-    if not data and type(readfile) == "function" and type(isfile) == "function" then
-        pcall(function()
-            local file = "VX_GT3_Preset_" .. name .. ".json"
-            if isfile(file) then
-                data = HttpService:JSONDecode(readfile(file))
-                self._presets[name] = data
-            end
-        end)
-    end
-    if type(data) ~= "table" then return false end
-    _applySettingsTable(data, nil)
-    return true
-end
-
-function Module:_createPanel()
-    local pg = Players.LocalPlayer and Players.LocalPlayer:WaitForChild("PlayerGui", 5)
+function Module:_createGui()
+    local player = Players.LocalPlayer
+    local pg = player and player:WaitForChild("PlayerGui", 5)
     if not pg then return end
 
-    local existing = pg:FindFirstChild("VX_Panel")
+    local existing = pg:FindFirstChild("VX_HUD")
     if existing then existing:Destroy() end
 
     local gui = Instance.new("ScreenGui")
-    gui.Name = "VX_Panel"
+    gui.Name = "VX_HUD"
     gui.ResetOnSpawn = false
     gui.IgnoreGuiInset = true
-    gui.DisplayOrder = 10
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.DisplayOrder = 5
     gui.Parent = pg
     self._gui = gui
+    self.gui = gui
 
-    local btn = Instance.new("TextButton")
-    btn.Name = "GT3_Toggle"
-    btn.Size = UDim2.new(0, 44, 0, 44)
-    btn.AnchorPoint = Vector2.new(0, 0.5)
-    btn.Position = UDim2.new(0, 14, 0.5, 0)
-    btn.BackgroundColor3 = GT3.carbonDeep
-    btn.BackgroundTransparency = 0.06
-    btn.Font = Enum.Font.GothamBlack
-    btn.TextSize = 13
-    btn.TextColor3 = GT3.amber
-    btn.Text = "GT3"
-    btn.Parent = gui
-    _corner(btn, 10)
-    _stroke(btn, GT3.amber, 0.3, 1.4)
-    self._toggleBtn = btn
-    self:_trackConn(btn.MouseButton1Click:Connect(function() self:toggle() end))
+    self:_createDashboard(gui)
+    self:_createNotifications(gui)
+    self:_createTelemetry(gui)
+    self:_createDiagnostics(gui)
 
-    local panel = Instance.new("Frame")
-    panel.Name = "GT3_Menu"
-    panel.Size = UDim2.new(0, 368, 0.84, 0)
-    panel.AnchorPoint = Vector2.new(0, 0.5)
-    panel.Position = UDim2.new(0, -388, 0.5, 0)
-    panel.BackgroundColor3 = GT3.carbonDeep
-    panel.BackgroundTransparency = 0.04
-    panel.Visible = false
-    panel.Parent = gui
-    _corner(panel, 10)
-    _stroke(panel, GT3.carbonLine, 0.2, 1.4)
-    self._panel = panel
+    if _getSetting("videoMode", false) then
+        self:_enterVideoMode()
+    end
+end
 
-    local sizeConstraint = Instance.new("UISizeConstraint")
-    sizeConstraint.MinSize = Vector2.new(300, 280)
-    sizeConstraint.MaxSize = Vector2.new(384, 600)
-    sizeConstraint.Parent = panel
-
-    local header = Instance.new("Frame")
-    header.Size = UDim2.new(1, 0, 0, 42)
-    header.BackgroundColor3 = GT3.carbon
-    header.BorderSizePixel = 0
-    header.Parent = panel
-    _corner(header, 10)
+function Module:_createDashboard(gui)
+    local dash = Instance.new("Frame")
+    dash.Name = "GT3_Dashboard"
+    dash.Size = UDim2.new(0, 366, 0, 162)
+    dash.AnchorPoint = Vector2.new(0.5, 1)
+    dash.Position = UDim2.new(0.5, 0, 1, -16)
+    dash.BackgroundColor3 = GT3.carbonDeep
+    dash.BackgroundTransparency = 0.08
+    dash.BorderSizePixel = 0
+    dash.Visible = false
+    dash.Parent = gui
+    _corner(dash, 10)
+    _stroke(dash, GT3.carbonLine, 0.2, 1.4)
+    self._dash = dash
 
     local trim = Instance.new("Frame")
     trim.Size = UDim2.new(1, -24, 0, 2)
     trim.Position = UDim2.new(0, 12, 0, 0)
     trim.BackgroundColor3 = GT3.amber
     trim.BorderSizePixel = 0
-    trim.Parent = header
+    trim.Parent = dash
 
-    local title = Instance.new("TextLabel")
-    title.Size = UDim2.new(1, -90, 1, 0)
-    title.Position = UDim2.new(0, 14, 0, 0)
-    title.BackgroundTransparency = 1
-    title.Font = Enum.Font.GothamBlack
-    title.TextSize = 13
-    title.TextXAlignment = Enum.TextXAlignment.Left
-    title.TextColor3 = GT3.text
-    title.Text = "VX // GT3 CARBON"
-    title.Parent = header
+    local ledBar = Instance.new("Frame")
+    ledBar.Size = UDim2.new(1, -28, 0, 7)
+    ledBar.Position = UDim2.new(0, 14, 0, 8)
+    ledBar.BackgroundTransparency = 1
+    ledBar.Parent = dash
 
-    local hint = Instance.new("TextLabel")
-    hint.Size = UDim2.new(0, 34, 0, 20)
-    hint.Position = UDim2.new(1, -74, 0, 11)
-    hint.BackgroundColor3 = GT3.carbonCard
-    hint.Font = Enum.Font.GothamBold
-    hint.TextSize = 10
-    hint.TextColor3 = GT3.amber
-    hint.Text = "F5"
-    hint.Parent = header
-    _corner(hint, 4)
+    local ledLayout = Instance.new("UIListLayout")
+    ledLayout.FillDirection = Enum.FillDirection.Horizontal
+    ledLayout.Padding = UDim.new(0, 3)
+    ledLayout.Parent = ledBar
 
-    local closeBtn = Instance.new("TextButton")
-    closeBtn.Size = UDim2.new(0, 28, 0, 28)
-    closeBtn.Position = UDim2.new(1, -34, 0, 7)
-    closeBtn.BackgroundColor3 = GT3.carbonCard
-    closeBtn.Font = Enum.Font.GothamBold
-    closeBtn.TextSize = 13
-    closeBtn.TextColor3 = GT3.crimson
-    closeBtn.Text = "X"
-    closeBtn.Parent = header
-    _corner(closeBtn, 6)
-    self:_trackConn(closeBtn.MouseButton1Click:Connect(function() self:close() end))
-
-    local tabBar = Instance.new("Frame")
-    tabBar.Size = UDim2.new(1, -16, 0, 28)
-    tabBar.Position = UDim2.new(0, 8, 0, 48)
-    tabBar.BackgroundTransparency = 1
-    tabBar.Parent = panel
-
-    local tabLayout = Instance.new("UIListLayout")
-    tabLayout.FillDirection = Enum.FillDirection.Horizontal
-    tabLayout.Padding = UDim.new(0, 3)
-    tabLayout.Parent = tabBar
-
-    for _, tabName in ipairs(TABS) do
-        local tBtn = Instance.new("TextButton")
-        tBtn.Size = UDim2.new(1 / #TABS, -3, 1, 0)
-        tBtn.BackgroundColor3 = GT3.carbonCard
-        tBtn.Font = Enum.Font.GothamBold
-        tBtn.TextSize = 10
-        tBtn.TextColor3 = GT3.muted
-        tBtn.Text = tabName
-        tBtn.TextTruncate = Enum.TextTruncate.AtEnd
-        tBtn.Parent = tabBar
-        _corner(tBtn, 5)
-        self._tabBtns[tabName] = tBtn
-        self:_trackConn(tBtn.MouseButton1Click:Connect(function()
-            self:_switchTab(tabName)
-        end))
+    self._shiftLeds = {}
+    for i = 1, 12 do
+        local led = Instance.new("Frame")
+        led.Size = UDim2.new(1 / 12, -3, 1, 0)
+        led.BackgroundColor3 = GT3.carbonCard
+        led.BorderSizePixel = 0
+        led.Parent = ledBar
+        _corner(led, 2)
+        self._shiftLeds[i] = led
     end
 
-    local scroll = Instance.new("ScrollingFrame")
-    scroll.Size = UDim2.new(1, -16, 1, -132)
-    scroll.Position = UDim2.new(0, 8, 0, 82)
-    scroll.BackgroundTransparency = 1
-    scroll.ScrollBarThickness = 4
-    scroll.ScrollBarImageColor3 = GT3.amber
-    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-    scroll.Parent = panel
+    local speedLbl = Instance.new("TextLabel")
+    speedLbl.Size = UDim2.new(0, 128, 0, 48)
+    speedLbl.Position = UDim2.new(0, 14, 0, 20)
+    speedLbl.BackgroundTransparency = 1
+    speedLbl.Font = Enum.Font.GothamBlack
+    speedLbl.TextSize = 44
+    speedLbl.TextXAlignment = Enum.TextXAlignment.Left
+    speedLbl.TextColor3 = GT3.text
+    speedLbl.Text = "0"
+    speedLbl.Parent = dash
+    self._speedLbl = speedLbl
+
+    local unitLbl = Instance.new("TextLabel")
+    unitLbl.Size = UDim2.new(0, 60, 0, 14)
+    unitLbl.Position = UDim2.new(0, 16, 0, 66)
+    unitLbl.BackgroundTransparency = 1
+    unitLbl.Font = Enum.Font.GothamBold
+    unitLbl.TextSize = 10
+    unitLbl.TextXAlignment = Enum.TextXAlignment.Left
+    unitLbl.TextColor3 = GT3.amber
+    unitLbl.Text = "MPH"
+    unitLbl.Parent = dash
+
+    local gearBox = Instance.new("Frame")
+    gearBox.Size = UDim2.new(0, 56, 0, 56)
+    gearBox.Position = UDim2.new(0.5, -28, 0, 22)
+    gearBox.BackgroundColor3 = GT3.carbon
+    gearBox.BorderSizePixel = 0
+    gearBox.Parent = dash
+    _corner(gearBox, 8)
+    _stroke(gearBox, GT3.amber, 0.35, 1.4)
+    self._gearBox = gearBox
+
+    local gearLbl = Instance.new("TextLabel")
+    gearLbl.Size = UDim2.new(1, 0, 1, 0)
+    gearLbl.BackgroundTransparency = 1
+    gearLbl.Font = Enum.Font.GothamBlack
+    gearLbl.TextSize = 30
+    gearLbl.TextColor3 = GT3.amber
+    gearLbl.Text = "1"
+    gearLbl.Parent = gearBox
+    self._gearLbl = gearLbl
+
+    local boostLbl = Instance.new("TextLabel")
+    boostLbl.Size = UDim2.new(0, 124, 0, 18)
+    boostLbl.Position = UDim2.new(1, -138, 0, 22)
+    boostLbl.BackgroundTransparency = 1
+    boostLbl.Font = Enum.Font.GothamBold
+    boostLbl.TextSize = 14
+    boostLbl.TextXAlignment = Enum.TextXAlignment.Right
+    boostLbl.TextColor3 = GT3.cyan
+    boostLbl.Text = "0.0 PSI"
+    boostLbl.Parent = dash
+    self._boostLbl = boostLbl
+
+    local boostBg = Instance.new("Frame")
+    boostBg.Size = UDim2.new(0, 112, 0, 5)
+    boostBg.Position = UDim2.new(1, -126, 0, 42)
+    boostBg.BackgroundColor3 = GT3.carbonCard
+    boostBg.BorderSizePixel = 0
+    boostBg.Parent = dash
+    _corner(boostBg, 2)
+
+    local boostFill = Instance.new("Frame")
+    boostFill.Size = UDim2.new(0, 0, 1, 0)
+    boostFill.BackgroundColor3 = GT3.cyan
+    boostFill.BorderSizePixel = 0
+    boostFill.Parent = boostBg
+    _corner(boostFill, 2)
+    self._boostFill = boostFill
+
+    local rpmLbl = Instance.new("TextLabel")
+    rpmLbl.Size = UDim2.new(0, 124, 0, 16)
+    rpmLbl.Position = UDim2.new(1, -138, 0, 54)
+    rpmLbl.BackgroundTransparency = 1
+    rpmLbl.Font = Enum.Font.Code
+    rpmLbl.TextSize = 12
+    rpmLbl.TextXAlignment = Enum.TextXAlignment.Right
+    rpmLbl.TextColor3 = GT3.muted
+    rpmLbl.Text = "900 RPM"
+    rpmLbl.Parent = dash
+    self._rpmLbl = rpmLbl
+
+    local rpmBg = Instance.new("Frame")
+    rpmBg.Size = UDim2.new(1, -28, 0, 10)
+    rpmBg.Position = UDim2.new(0, 14, 0, 86)
+    rpmBg.BackgroundColor3 = GT3.carbonCard
+    rpmBg.BorderSizePixel = 0
+    rpmBg.Parent = dash
+    _corner(rpmBg, 4)
+
+    local rpmFill = Instance.new("Frame")
+    rpmFill.Size = UDim2.new(0, 0, 1, 0)
+    rpmFill.BackgroundColor3 = GT3.green
+    rpmFill.BorderSizePixel = 0
+    rpmFill.Parent = rpmBg
+    _corner(rpmFill, 4)
+    self._rpmFill = rpmFill
+
+    local redMark = Instance.new("Frame")
+    redMark.Size = UDim2.new(0, 2, 1, 2)
+    redMark.Position = UDim2.new(0.9, 0, 0, -1)
+    redMark.BackgroundColor3 = GT3.crimson
+    redMark.BorderSizePixel = 0
+    redMark.ZIndex = 3
+    redMark.Parent = rpmBg
+    self._redMark = redMark
+
+    local thrBg = Instance.new("Frame")
+    thrBg.Size = UDim2.new(0.5, -18, 0, 5)
+    thrBg.Position = UDim2.new(0, 14, 0, 102)
+    thrBg.BackgroundColor3 = GT3.carbonCard
+    thrBg.BorderSizePixel = 0
+    thrBg.Parent = dash
+    _corner(thrBg, 2)
+
+    local thrFill = Instance.new("Frame")
+    thrFill.Size = UDim2.new(0, 0, 1, 0)
+    thrFill.BackgroundColor3 = GT3.green
+    thrFill.BorderSizePixel = 0
+    thrFill.Parent = thrBg
+    _corner(thrFill, 2)
+    self._thrFill = thrFill
+
+    local brkBg = Instance.new("Frame")
+    brkBg.Size = UDim2.new(0.5, -18, 0, 5)
+    brkBg.Position = UDim2.new(0.5, 4, 0, 102)
+    brkBg.BackgroundColor3 = GT3.carbonCard
+    brkBg.BorderSizePixel = 0
+    brkBg.Parent = dash
+    _corner(brkBg, 2)
+
+    local brkFill = Instance.new("Frame")
+    brkFill.Size = UDim2.new(0, 0, 1, 0)
+    brkFill.BackgroundColor3 = GT3.crimson
+    brkFill.BorderSizePixel = 0
+    brkFill.Parent = brkBg
+    _corner(brkFill, 2)
+    self._brkFill = brkFill
+
+    local metaLbl = Instance.new("TextLabel")
+    metaLbl.Size = UDim2.new(1, -28, 0, 18)
+    metaLbl.Position = UDim2.new(0, 14, 0, 114)
+    metaLbl.BackgroundTransparency = 1
+    metaLbl.Font = Enum.Font.GothamBold
+    metaLbl.TextSize = 11
+    metaLbl.TextXAlignment = Enum.TextXAlignment.Left
+    metaLbl.TextColor3 = GT3.muted
+    metaLbl.Text = "AWD  |  NORMAL  |  STG 1"
+    metaLbl.Parent = dash
+    self._metaLbl = metaLbl
+
+    local flagsLbl = Instance.new("TextLabel")
+    flagsLbl.Size = UDim2.new(1, -120, 0, 18)
+    flagsLbl.Position = UDim2.new(0, 14, 0, 134)
+    flagsLbl.BackgroundTransparency = 1
+    flagsLbl.Font = Enum.Font.GothamBold
+    flagsLbl.TextSize = 11
+    flagsLbl.TextXAlignment = Enum.TextXAlignment.Left
+    flagsLbl.TextColor3 = GT3.green
+    flagsLbl.Text = ""
+    flagsLbl.Parent = dash
+    self._flagsLbl = flagsLbl
+
+    local brakeTempLbl = Instance.new("TextLabel")
+    brakeTempLbl.Size = UDim2.new(0, 96, 0, 18)
+    brakeTempLbl.Position = UDim2.new(1, -110, 0, 134)
+    brakeTempLbl.BackgroundTransparency = 1
+    brakeTempLbl.Font = Enum.Font.Code
+    brakeTempLbl.TextSize = 11
+    brakeTempLbl.TextXAlignment = Enum.TextXAlignment.Right
+    brakeTempLbl.TextColor3 = GT3.muted
+    brakeTempLbl.Text = "BRK 60C"
+    brakeTempLbl.Parent = dash
+    self._brakeTempLbl = brakeTempLbl
+end
+
+function Module:_createNotifications(gui)
+    local nc = Instance.new("Frame")
+    nc.Name = "Notifications"
+    nc.Size = UDim2.new(0, 300, 0, 180)
+    nc.Position = UDim2.new(0.5, -150, 0, 14)
+    nc.BackgroundTransparency = 1
+    nc.Parent = gui
 
     local list = Instance.new("UIListLayout")
     list.Padding = UDim.new(0, 6)
-    list.Parent = scroll
-
-    local pad = Instance.new("UIPadding")
-    pad.PaddingRight = UDim.new(0, 4)
-    pad.PaddingBottom = UDim.new(0, 6)
-    pad.Parent = scroll
-    self._scroll = scroll
-
-    self:_createFooter(panel)
-    self:_switchTab("Dynamics")
+    list.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    list.Parent = nc
+    self._notifContainer = nc
 end
 
-function Module:_createFooter(panel)
-    local footer = Instance.new("Frame")
-    footer.Size = UDim2.new(1, -16, 0, 36)
-    footer.Position = UDim2.new(0, 8, 1, -44)
-    footer.BackgroundTransparency = 1
-    footer.Parent = panel
+function Module:notify(titleOrMsg, msgOrDuration, color, duration)
+    if not self._notifContainer or self._videoMode then return end
 
-    local fLayout = Instance.new("UIListLayout")
-    fLayout.FillDirection = Enum.FillDirection.Horizontal
-    fLayout.Padding = UDim.new(0, 6)
-    fLayout.Parent = footer
-
-    local function footerBtn(text, col, fn)
-        local b = Instance.new("TextButton")
-        b.Size = UDim2.new(1 / 3, -4, 1, 0)
-        b.BackgroundColor3 = GT3.carbon
-        b.Font = Enum.Font.GothamBold
-        b.TextSize = 11
-        b.TextColor3 = col
-        b.Text = text
-        b.Parent = footer
-        _corner(b, 6)
-        _stroke(b, col, 0.45)
-        self:_trackConn(b.MouseButton1Click:Connect(fn))
+    local title, msg, accent, dur
+    if msgOrDuration == nil or type(msgOrDuration) == "number" then
+        title = "GT3"
+        msg = tostring(titleOrMsg)
+        accent = GT3.amber
+        dur = msgOrDuration or 2.4
+    else
+        title = tostring(titleOrMsg)
+        msg = tostring(msgOrDuration)
+        accent = color or GT3.amber
+        dur = duration or 2.4
     end
 
-    footerBtn("Save", GT3.green, function()
-        if self:_savePreset("Custom1") then
-            self.ui:notify("PRESET", "Saved Custom1", GT3.green, 2)
+    local toast = Instance.new("Frame")
+    toast.Size = UDim2.new(1, 0, 0, 44)
+    toast.BackgroundColor3 = GT3.carbonDeep
+    toast.BackgroundTransparency = 0.08
+    toast.BorderSizePixel = 0
+    toast.Parent = self._notifContainer
+    _corner(toast, 8)
+    _stroke(toast, accent, 0.3)
+
+    local bar = Instance.new("Frame")
+    bar.Size = UDim2.new(0, 4, 1, -10)
+    bar.Position = UDim2.new(0, 6, 0, 5)
+    bar.BackgroundColor3 = accent
+    bar.BorderSizePixel = 0
+    bar.Parent = toast
+    _corner(bar, 2)
+
+    local titleLbl = Instance.new("TextLabel")
+    titleLbl.Size = UDim2.new(1, -24, 0, 15)
+    titleLbl.Position = UDim2.new(0, 16, 0, 5)
+    titleLbl.BackgroundTransparency = 1
+    titleLbl.Font = Enum.Font.GothamBlack
+    titleLbl.TextSize = 10
+    titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+    titleLbl.TextColor3 = accent
+    titleLbl.Text = string.upper(title)
+    titleLbl.Parent = toast
+
+    local msgLbl = Instance.new("TextLabel")
+    msgLbl.Size = UDim2.new(1, -24, 0, 18)
+    msgLbl.Position = UDim2.new(0, 16, 0, 21)
+    msgLbl.BackgroundTransparency = 1
+    msgLbl.Font = Enum.Font.GothamSemibold
+    msgLbl.TextSize = 12
+    msgLbl.TextXAlignment = Enum.TextXAlignment.Left
+    msgLbl.TextColor3 = GT3.text
+    msgLbl.Text = msg
+    msgLbl.Parent = toast
+
+    task.delay(dur, function()
+        if toast and toast.Parent then
+            TweenService:Create(toast, TweenInfo.new(0.25), { BackgroundTransparency = 1 }):Play()
+            TweenService:Create(bar, TweenInfo.new(0.25), { BackgroundTransparency = 1 }):Play()
+            TweenService:Create(titleLbl, TweenInfo.new(0.25), { TextTransparency = 1 }):Play()
+            TweenService:Create(msgLbl, TweenInfo.new(0.25), { TextTransparency = 1 }):Play()
+            task.wait(0.26)
+            if toast and toast.Parent then toast:Destroy() end
         end
     end)
-    footerBtn("Load", GT3.cyan, function()
-        if self:_loadPreset("Custom1") then
-            self.ui:notify("PRESET", "Loaded Custom1", GT3.cyan, 2)
-            self:_refreshAllRows()
+end
+
+function Module:_createTelemetry(gui)
+    local f = Instance.new("Frame")
+    f.Name = "GT3_Telemetry"
+    f.Size = UDim2.new(0, 260, 0, 288)
+    f.Position = UDim2.new(0, 16, 0, 16)
+    f.BackgroundColor3 = GT3.carbonDeep
+    f.BackgroundTransparency = 0.1
+    f.Visible = _getSetting("physics.telemetryHud", false)
+    f.Parent = gui
+    _corner(f, 8)
+    _stroke(f, GT3.amber, 0.4)
+    self._telFrame = f
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -16, 0, 24)
+    title.Position = UDim2.new(0, 10, 0, 6)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.GothamBlack
+    title.TextSize = 11
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.TextColor3 = GT3.amber
+    title.Text = "GT3 TELEMETRY (F2)"
+    title.Parent = f
+
+    local keys = { "State", "Speed", "Power", "RPM", "Gear", "Boost", "Throttle", "Slip", "Slope", "Grip", "Tires", "Brakes" }
+    for i, k in ipairs(keys) do
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, -20, 0, 18)
+        lbl.Position = UDim2.new(0, 10, 0, 32 + (i - 1) * 20)
+        lbl.BackgroundTransparency = 1
+        lbl.Font = Enum.Font.Code
+        lbl.TextSize = 11
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextColor3 = GT3.text
+        lbl.Text = k .. ": --"
+        lbl.Parent = f
+        self._telLabels[k] = lbl
+    end
+end
+
+function Module:toggleTelemetry()
+    local nextVal = not _getSetting("physics.telemetryHud", false)
+    _setSetting("physics.telemetryHud", nextVal)
+end
+
+function Module:_createDiagnostics(gui)
+    local f = Instance.new("Frame")
+    f.Name = "GT3_Diagnostics"
+    f.Size = UDim2.new(0, 350, 0, 400)
+    f.Position = UDim2.new(1, -366, 0, 16)
+    f.BackgroundColor3 = GT3.carbonDeep
+    f.BackgroundTransparency = 0.1
+    f.Visible = false
+    f.Parent = gui
+    _corner(f, 8)
+    _stroke(f, GT3.cyan, 0.4)
+    self._diagFrame = f
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -16, 0, 24)
+    title.Position = UDim2.new(0, 10, 0, 6)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.GothamBlack
+    title.TextSize = 11
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.TextColor3 = GT3.cyan
+    title.Text = "VX DIAGNOSTICS (F3)"
+    title.Parent = f
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, -14, 1, -38)
+    scroll.Position = UDim2.new(0, 7, 0, 32)
+    scroll.BackgroundTransparency = 1
+    scroll.ScrollBarThickness = 4
+    scroll.ScrollBarImageColor3 = GT3.cyan
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.Parent = f
+
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 2)
+    layout.Parent = scroll
+    self._diagScroll = scroll
+end
+
+function Module:toggleDiagnostics()
+    self._diagOpen = not self._diagOpen
+    if self._diagFrame then
+        self._diagFrame.Visible = self._diagOpen and not self._videoMode
+    end
+end
+
+function Module:_refreshDiagnostics()
+    if not self._diagFrame or not self._diagFrame.Visible then return end
+    local now = os.clock()
+    if now - self._lastDiagUpdate < 0.25 then return end
+    self._lastDiagUpdate = now
+
+    local all = _G.VX.diagnostics and _G.VX.diagnostics.getAll() or {}
+    local keys = {}
+    for k in pairs(all) do table.insert(keys, k) end
+    table.sort(keys)
+
+    for _, k in ipairs(keys) do
+        local entry = all[k]
+        local lbl = self._diagLabels[k]
+        if not lbl then
+            lbl = Instance.new("TextLabel")
+            lbl.Size = UDim2.new(1, -8, 0, 18)
+            lbl.BackgroundTransparency = 1
+            lbl.Font = Enum.Font.Code
+            lbl.TextSize = 11
+            lbl.TextXAlignment = Enum.TextXAlignment.Left
+            lbl.TextColor3 = GT3.text
+            lbl.Parent = self._diagScroll
+            self._diagLabels[k] = lbl
+        end
+        local status = entry.status
+        lbl.TextColor3 = (status == "error") and GT3.crimson or ((status == "warn") and GT3.amber or GT3.text)
+        lbl.Text = string.format("%-22s %s %s", entry.schema.label or k, tostring(entry.value), entry.schema.unit or "")
+    end
+end
+
+function Module:toggleVideoMode()
+    _setSetting("videoMode", not _getSetting("videoMode", false))
+end
+
+-- ==================== VIDEO MODE (KEEP PANEL + PEDALS + STEERING) ====================
+function Module:_enterVideoMode()
+    if self._videoMode then return end
+    self._videoMode = true
+
+    -- Hide VX_HUD elements (Dashboard + Overlays), keep VX_Panel visible!
+    if self._dash then self._dash.Visible = false end
+    if self._notifContainer then self._notifContainer.Visible = false end
+    if self._telFrame then self._telFrame.Visible = false end
+    if self._diagFrame then self._diagFrame.Visible = false end
+
+    local player = Players.LocalPlayer
+    local pg = player and player:FindFirstChild("PlayerGui")
+    if pg then
+        -- Walk MainGUIHandler descendants: hide everything except Pedals & Steering (and their ancestors)
+        local mgh = pg:FindFirstChild("MainGUIHandler")
+        if mgh then
+            local vc = mgh:FindFirstChild("VehicleControls")
+            local controls = vc and vc:FindFirstChild("Controls")
+            local pedals = controls and controls:FindFirstChild("Pedals")
+            local steering = controls and controls:FindFirstChild("Steering")
+
+            local function isKeepList(obj)
+                if pedals and (obj == pedals or obj:IsDescendantOf(pedals) or pedals:IsDescendantOf(obj)) then
+                    return true
+                end
+                if steering and (obj == steering or obj:IsDescendantOf(steering) or steering:IsDescendantOf(obj)) then
+                    return true
+                end
+                return false
+            end
+
+            for _, desc in ipairs(mgh:GetDescendants()) do
+                if desc:IsA("GuiObject") and not isKeepList(desc) then
+                    if self._hiddenGuiObjs[desc] == nil then
+                        self._hiddenGuiObjs[desc] = desc.Visible
+                    end
+                    desc.Visible = false
+                end
+            end
+        end
+
+        -- Hide other ScreenGuis except VX_HUD, VX_Panel, MainGUIHandler, and TouchGui
+        for _, child in ipairs(pg:GetChildren()) do
+            if child:IsA("ScreenGui")
+                and child ~= self._gui
+                and child.Name ~= "VX_Panel"
+                and child.Name ~= "MainGUIHandler"
+                and child.Name ~= "TouchGui"
+            then
+                if self._hiddenGuis[child] == nil then
+                    self._hiddenGuis[child] = child.Enabled
+                end
+                child.Enabled = false
+            end
+        end
+    end
+
+    -- Ensure VX_Panel remains visible
+    if _G.VX.Panel and type(_G.VX.Panel.setHidden) == "function" then
+        _G.VX.Panel:setHidden(false)
+    end
+end
+
+function Module:_exitVideoMode()
+    if not self._videoMode then return end
+    self._videoMode = false
+
+    for obj, wasVisible in pairs(self._hiddenGuiObjs) do
+        if obj and obj.Parent then
+            obj.Visible = wasVisible
+        end
+    end
+    self._hiddenGuiObjs = {}
+
+    for gui, wasEnabled in pairs(self._hiddenGuis) do
+        if gui and gui.Parent then
+            gui.Enabled = wasEnabled
+        end
+    end
+    self._hiddenGuis = {}
+
+    if self._notifContainer then self._notifContainer.Visible = true end
+    if self._telFrame then self._telFrame.Visible = _getSetting("physics.telemetryHud", false) end
+    if self._diagFrame then self._diagFrame.Visible = self._diagOpen end
+end
+
+function Module:_update()
+    if not self._dash then return end
+    local st = self.state:getVehicleState()
+    local active = (st ~= "Disabled" and st ~= "Exiting") and not self._videoMode
+    self._dash.Visible = active
+
+    if self._diagFrame and self._diagFrame.Visible then
+        self:_refreshDiagnostics()
+    end
+    if not active then return end
+
+    local auth = _G.VX.Authority
+    local handle = auth and auth:getHandle()
+    local velPart = handle and ((handle.root and handle.root.PrimaryPart) or handle.platform or handle.chassis or handle.seat)
+    local rawSpeed = velPart and velPart.AssemblyLinearVelocity.Magnitude or 0
+    local speedMph = rawSpeed * 0.626
+    self._speedLbl.Text = tostring(math.floor(speedMph + 0.5))
+
+    local gear = self.powertrain:getGear()
+    self._gearLbl.Text = (gear == -1) and "R" or ((gear == 0) and "N" or tostring(gear))
+
+    local prof = self.profiles:current()
+    local maxRpm = (prof and prof.maxRPM) or 8500
+    local redline = (prof and prof.redlineRPM) or 8200
+    local rpm = self.powertrain:getRPM() or 900
+    local pct = math.clamp(rpm / maxRpm, 0, 1)
+    local redPct = math.clamp(redline / maxRpm, 0.5, 0.98)
+
+    self._rpmLbl.Text = string.format("%d RPM", math.floor(rpm))
+    self._rpmFill.Size = UDim2.new(pct, 0, 1, 0)
+    self._rpmFill.BackgroundColor3 = (rpm >= redline * 0.96) and GT3.crimson or ((rpm >= redline * 0.82) and GT3.amber or GT3.green)
+    self._redMark.Position = UDim2.new(redPct, 0, 0, -1)
+
+    local ledPct = math.clamp((rpm - prof.idleRPM) / math.max(1, redline - prof.idleRPM), 0, 1)
+    local litCount = math.floor(ledPct * 12 + 0.3)
+    local flashRed = (rpm >= redline * 0.96) and ((os.clock() * 14) % 1 > 0.5)
+    for i = 1, 12 do
+        local led = self._shiftLeds[i]
+        if flashRed then
+            led.BackgroundColor3 = GT3.crimson
+        elseif i <= litCount then
+            led.BackgroundColor3 = (i >= 10) and GT3.crimson or ((i >= 6) and GT3.amber or GT3.green)
         else
-            self.ui:notify("PRESET", "No Custom1 saved", GT3.amber, 2)
-        end
-    end)
-    footerBtn("Reset All", GT3.amber, function()
-        _G.VX.resetAll()
-        self.ui:notify("SYSTEM", "All settings reset", GT3.amber, 2)
-        self:_refreshAllRows()
-    end)
-end
-
-function Module:open()
-    if not self._panel then return end
-    self._isOpen = true
-    self._panel.Visible = true
-    if self._slideInSound then pcall(function() self._slideInSound:Play() end) end
-    TweenService:Create(self._panel, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-        Position = UDim2.new(0, 14, 0.5, 0),
-    }):Play()
-    if self._toggleBtn then
-        TweenService:Create(self._toggleBtn, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-            Position = UDim2.new(0, 388, 0.5, 0),
-        }):Play()
-    end
-end
-
-function Module:close()
-    if not self._panel then return end
-    self._isOpen = false
-    if self._slideOutSound then pcall(function() self._slideOutSound:Play() end) end
-    local tw = TweenService:Create(self._panel, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
-        Position = UDim2.new(0, -388, 0.5, 0),
-    })
-    tw:Play()
-    if self._toggleBtn then
-        TweenService:Create(self._toggleBtn, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
-            Position = UDim2.new(0, 14, 0.5, 0),
-        }):Play()
-    end
-    tw.Completed:Once(function()
-        if not self._isOpen and self._panel then
-            self._panel.Visible = false
-        end
-    end)
-end
-
-function Module:toggle()
-    if self._isOpen then self:close() else self:open() end
-end
-
-function Module:_switchTab(tabName)
-    self:_clearTabConns()
-    self._activeTab = tabName
-    self._rowUpdaters = {}
-    self._profileCards = {}
-    self._sysInfoLbl = nil
-
-    for name, b in pairs(self._tabBtns) do
-        local sel = (name == tabName)
-        b.BackgroundColor3 = sel and GT3.amber or GT3.carbonCard
-        b.TextColor3 = sel and GT3.carbonDeep or GT3.muted
-    end
-
-    for _, child in ipairs(self._scroll:GetChildren()) do
-        if not child:IsA("UIListLayout") and not child:IsA("UIPadding") then
-            child:Destroy()
+            led.BackgroundColor3 = GT3.carbonCard
         end
     end
-    self._scroll.CanvasPosition = Vector2.new(0, 0)
 
-    if tabName == "Dynamics" then
-        self:_buildDynamics()
-    elseif tabName == "Physics" then
-        self:_buildPhysics()
-    elseif tabName == "Audio" then
-        self:_buildAudio()
-    elseif tabName == "Engine" then
-        self:_buildEngine()
-    elseif tabName == "Controls" then
-        self:_buildControls()
-    elseif tabName == "Lights" then
-        self:_buildLights()
+    local psi = self.drive:getBoost() or 0
+    local stg = _getSetting("turboStage", 1)
+    local customMult = _getSetting("turboCustomMultiplier", 1.0)
+    local stageCfg = self.core.config and self.core.config.turboStages and self.core.config.turboStages[stg]
+    local maxPsi = ((stageCfg and stageCfg.targetBoostPSI) or 21) * customMult
+    self._boostLbl.Text = string.format("%.1f PSI", psi)
+    self._boostFill.Size = UDim2.new(math.clamp(psi / math.max(1, maxPsi), 0, 1), 0, 1, 0)
+
+    local smoothed = self.powertrain:getSmoothedThrottle() or 0
+    local thr = math.max(0, smoothed)
+    local brk = math.max(0, -smoothed)
+    self._thrFill.Size = UDim2.new(math.clamp(thr, 0, 1), 0, 1, 0)
+    self._brkFill.Size = UDim2.new(math.clamp(brk, 0, 1), 0, 1, 0)
+
+    local dt = _getSetting("drivetrain", "AWD")
+    local dm = string.upper(tostring(_getSetting("weightTransferMode", "Normal")))
+    local hp = (self.drive.getHorsepower and self.drive:getHorsepower()) or 0
+    self._metaLbl.Text = string.format("%s | %s | STG %d | %dHP | %s", dt, dm, stg, math.floor(hp + 0.5), prof and prof.name or "Default")
+
+    local absCount = self.drive._absActivations or 0
+    if absCount > self._lastAbsCount then
+        self._lastAbsCount = absCount
+        self._lastAbsTime = os.clock()
     end
-end
+    local absLive = (os.clock() - self._lastAbsTime) < 0.35
 
-function Module:_addSection(title)
-    local lbl = Instance.new("TextLabel")
-    lbl.Size = UDim2.new(1, 0, 0, 20)
-    lbl.BackgroundTransparency = 1
-    lbl.Font = Enum.Font.GothamBlack
-    lbl.TextSize = 10
-    lbl.TextXAlignment = Enum.TextXAlignment.Left
-    lbl.TextColor3 = GT3.amber
-    lbl.Text = "  " .. string.upper(title)
-    lbl.Parent = self._scroll
-end
+    local spinning = self.chassis.spinActive == true
+    local flags = {}
+    if _getSetting("physics.tractionControl", false) and spinning then table.insert(flags, "TCS") end
+    if absLive then table.insert(flags, "ABS") end
+    if self.powertrain:isRevLimiting() then table.insert(flags, "REV") end
+    if self.powertrain:isTwostepActive() then table.insert(flags, "2-STEP") end
+    if self.powertrain:getShiftState() == "open" then table.insert(flags, "CLUTCH") end
+    if self.powertrain:getLaunchState() == "holding" then table.insert(flags, "LAUNCH") end
+    if spinning then table.insert(flags, "SLIP") end
+    self._flagsLbl.Text = table.concat(flags, " • ")
+    self._flagsLbl.TextColor3 = spinning and GT3.amber or GT3.green
 
-function Module:_addSettingRow(path, customLabel)
-    local reg = _G.VX.registry and _G.VX.registry:get("settings", path)
-    local schema = reg and reg.schema or reg
-    if not schema then return end
+    local bNorm = math.clamp(self.drive.brakeTemp or 0, 0, 1)
+    local bDeg = 60 + bNorm * 640
+    self._brakeTempLbl.Text = string.format("BRK %.0fC", bDeg)
+    self._brakeTempLbl.TextColor3 = (bNorm >= 0.75) and GT3.crimson or ((bNorm >= 0.45) and GT3.amber or GT3.muted)
 
-    local t = schema.type
-    local isBool = (t == "boolean")
-    local isTurboButtons = (path == "turboStage")
-    local hasOptions = (t == "enum" and type(schema.options) == "table")
-    local hasLabels = (type(schema.enumLabels) == "table")
-    local isCycler = hasOptions and (#schema.options > 5)
-    local isSegmented = isTurboButtons or (hasOptions and #schema.options <= 5) or (hasLabels and #schema.enumLabels <= 5)
-    local isSlider = (t == "number_range" or t == "number_stepped" or t == "float" or t == "int") and not isSegmented
-
-    local row = Instance.new("Frame")
-    row.Size = UDim2.new(1, 0, 0, isSlider and 56 or (isSegmented and 58 or 38))
-    row.BackgroundColor3 = GT3.carbonCard
-    row.Parent = self._scroll
-    _corner(row, 7)
-    _stroke(row, GT3.carbonLine, 0.55)
-
-    local lbl = Instance.new("TextLabel")
-    lbl.Size = UDim2.new(isSlider and 0.65 or (isSegmented and 1 or 0.62), -14, 0, 22)
-    lbl.Position = UDim2.new(0, 10, 0, (isBool or isCycler) and 8 or 4)
-    lbl.BackgroundTransparency = 1
-    lbl.Font = Enum.Font.GothamSemibold
-    lbl.TextSize = 12
-    lbl.TextXAlignment = Enum.TextXAlignment.Left
-    lbl.TextColor3 = GT3.text
-    lbl.TextTruncate = Enum.TextTruncate.AtEnd
-    lbl.Text = customLabel or schema.label or path
-    lbl.Parent = row
-
-    if isBool then
-        local switch = Instance.new("TextButton")
-        switch.Size = UDim2.new(0, 48, 0, 22)
-        switch.Position = UDim2.new(1, -58, 0, 8)
-        switch.BackgroundColor3 = GT3.carbon
-        switch.Text = ""
-        switch.Parent = row
-        _corner(switch, 11)
-
-        local knob = Instance.new("Frame")
-        knob.Size = UDim2.new(0, 16, 0, 16)
-        knob.Position = UDim2.new(0, 3, 0, 3)
-        knob.BackgroundColor3 = GT3.text
-        knob.Parent = switch
-        _corner(knob, 8)
-
-        local function sync(animate)
-            local v = _G.VX.getSetting(path) == true
-            local targetBg = v and GT3.green or GT3.carbon
-            local targetPos = v and UDim2.new(1, -19, 0, 3) or UDim2.new(0, 3, 0, 3)
-            if animate then
-                TweenService:Create(switch, TweenInfo.new(0.14), { BackgroundColor3 = targetBg }):Play()
-                TweenService:Create(knob, TweenInfo.new(0.14), { Position = targetPos }):Play()
-            else
-                switch.BackgroundColor3 = targetBg
-                knob.Position = targetPos
-            end
-        end
-        sync(false)
-        self._rowUpdaters[path] = function() sync(true) end
-
-        self:_trackTabConn(switch.MouseButton1Click:Connect(function()
-            _G.VX.setSetting(path, not (_G.VX.getSetting(path) == true))
-            sync(true)
-        end))
-
-    elseif isCycler then
-        local opts = schema.options
-        local holder = Instance.new("Frame")
-        holder.Size = UDim2.new(0, 138, 0, 24)
-        holder.Position = UDim2.new(1, -148, 0, 7)
-        holder.BackgroundColor3 = GT3.carbon
-        holder.Parent = row
-        _corner(holder, 6)
-
-        local prevBtn = Instance.new("TextButton")
-        prevBtn.Size = UDim2.new(0, 24, 1, 0)
-        prevBtn.BackgroundTransparency = 1
-        prevBtn.Font = Enum.Font.GothamBold
-        prevBtn.TextSize = 12
-        prevBtn.TextColor3 = GT3.amber
-        prevBtn.Text = "<"
-        prevBtn.Parent = holder
-
-        local valLbl = Instance.new("TextLabel")
-        valLbl.Size = UDim2.new(1, -48, 1, 0)
-        valLbl.Position = UDim2.new(0, 24, 0, 0)
-        valLbl.BackgroundTransparency = 1
-        valLbl.Font = Enum.Font.GothamBold
-        valLbl.TextSize = 10
-        valLbl.TextColor3 = GT3.text
-        valLbl.TextTruncate = Enum.TextTruncate.AtEnd
-        valLbl.Parent = holder
-
-        local nextBtn = Instance.new("TextButton")
-        nextBtn.Size = UDim2.new(0, 24, 1, 0)
-        nextBtn.Position = UDim2.new(1, -24, 0, 0)
-        nextBtn.BackgroundTransparency = 1
-        nextBtn.Font = Enum.Font.GothamBold
-        nextBtn.TextSize = 12
-        nextBtn.TextColor3 = GT3.amber
-        nextBtn.Text = ">"
-        nextBtn.Parent = holder
-
-        local function sync()
-            valLbl.Text = tostring(_G.VX.getSetting(path) or schema.default)
-        end
-        sync()
-        self._rowUpdaters[path] = sync
-
-        local function stepOpt(dir)
-            local cur = _G.VX.getSetting(path) or schema.default
-            local idx = 1
-            for i, opt in ipairs(opts) do if opt == cur then idx = i; break end end
-            idx = ((idx - 1 + dir) % #opts) + 1
-            _G.VX.setSetting(path, opts[idx])
-            sync()
-        end
-        self:_trackTabConn(prevBtn.MouseButton1Click:Connect(function() stepOpt(-1) end))
-        self:_trackTabConn(nextBtn.MouseButton1Click:Connect(function() stepOpt(1) end))
-
-    elseif isSegmented then
-        local holder = Instance.new("Frame")
-        holder.Size = UDim2.new(1, -20, 0, 24)
-        holder.Position = UDim2.new(0, 10, 0, 28)
-        holder.BackgroundTransparency = 1
-        holder.Parent = row
-
-        local hl = Instance.new("UIListLayout")
-        hl.FillDirection = Enum.FillDirection.Horizontal
-        hl.Padding = UDim.new(0, 4)
-        hl.Parent = holder
-
-        local items = {}
-        if isTurboButtons then
-            items = {
-                { val = 1, label = "Stg 1 (21)" },
-                { val = 2, label = "Stg 2 (42)" },
-                { val = 3, label = "Stg 3 (78)" },
-            }
-        elseif hasOptions then
-            for _, opt in ipairs(schema.options) do
-                table.insert(items, { val = opt, label = tostring(opt) })
-            end
-        else
-            local minV = schema.min or 1
-            for idx, txt in ipairs(schema.enumLabels) do
-                table.insert(items, { val = minV + idx - 1, label = txt })
-            end
-        end
-
-        local btns = {}
-        for _, item in ipairs(items) do
-            local b = Instance.new("TextButton")
-            b.Size = UDim2.new(1 / #items, -3, 1, 0)
-            b.Font = Enum.Font.GothamBold
-            b.TextSize = (#items >= 4) and 10 or 11
-            b.Text = item.label
-            b.TextTruncate = Enum.TextTruncate.AtEnd
-            b.Parent = holder
-            _corner(b, 5)
-            btns[item.val] = b
-            self:_trackTabConn(b.MouseButton1Click:Connect(function()
-                _G.VX.setSetting(path, item.val)
-            end))
-        end
-
-        local function sync()
-            local v = _G.VX.getSetting(path)
-            if v == nil then v = schema.default end
-            for val, b in pairs(btns) do
-                local active = (v == val)
-                b.BackgroundColor3 = active and GT3.amber or GT3.carbon
-                b.TextColor3 = active and GT3.carbonDeep or GT3.muted
-            end
-        end
-        sync()
-        self._rowUpdaters[path] = sync
-
-    elseif isSlider then
-        local minV = schema.min or 0
-        local maxV = schema.max or 1
-        local step = schema.step or 0.05
-        local invStep = 1 / step
-
-        local valLbl = Instance.new("TextLabel")
-        valLbl.Size = UDim2.new(0.35, -10, 0, 20)
-        valLbl.Position = UDim2.new(0.65, 0, 0, 4)
-        valLbl.BackgroundTransparency = 1
-        valLbl.Font = Enum.Font.Code
-        valLbl.TextSize = 12
-        valLbl.TextXAlignment = Enum.TextXAlignment.Right
-        valLbl.TextColor3 = GT3.amber
-        valLbl.Parent = row
-
-        local minusBtn = Instance.new("TextButton")
-        minusBtn.Size = UDim2.new(0, 22, 0, 20)
-        minusBtn.Position = UDim2.new(0, 10, 0, 29)
-        minusBtn.BackgroundColor3 = GT3.carbon
-        minusBtn.Font = Enum.Font.GothamBold
-        minusBtn.TextSize = 13
-        minusBtn.TextColor3 = GT3.muted
-        minusBtn.Text = "-"
-        minusBtn.Parent = row
-        _corner(minusBtn, 5)
-
-        local plusBtn = Instance.new("TextButton")
-        plusBtn.Size = UDim2.new(0, 22, 0, 20)
-        plusBtn.Position = UDim2.new(1, -32, 0, 29)
-        plusBtn.BackgroundColor3 = GT3.carbon
-        plusBtn.Font = Enum.Font.GothamBold
-        plusBtn.TextSize = 13
-        plusBtn.TextColor3 = GT3.muted
-        plusBtn.Text = "+"
-        plusBtn.Parent = row
-        _corner(plusBtn, 5)
-
-        local track = Instance.new("Frame")
-        track.Size = UDim2.new(1, -76, 0, 8)
-        track.Position = UDim2.new(0, 38, 0, 35)
-        track.BackgroundColor3 = GT3.carbon
-        track.Parent = row
-        _corner(track, 4)
-
-        local fill = Instance.new("Frame")
-        fill.BackgroundColor3 = GT3.amber
-        fill.Size = UDim2.new(0, 0, 1, 0)
-        fill.Parent = track
-        _corner(fill, 4)
-
-        local knob = Instance.new("Frame")
-        knob.Size = UDim2.new(0, 14, 0, 14)
-        knob.AnchorPoint = Vector2.new(0.5, 0.5)
-        knob.Position = UDim2.new(0, 0, 0.5, 0)
-        knob.BackgroundColor3 = GT3.text
-        knob.ZIndex = 3
-        knob.Parent = track
-        _corner(knob, 7)
-
-        local function sync()
-            local v = tonumber(_G.VX.getSetting(path))
-            if v == nil then v = schema.default or minV end
-            local pct = math.clamp((v - minV) / math.max(0.00001, maxV - minV), 0, 1)
-            fill.Size = UDim2.new(pct, 0, 1, 0)
-            knob.Position = UDim2.new(pct, 0, 0.5, 0)
-            valLbl.Text = self:_formatNumber(path, v, schema)
-        end
-        sync()
-        self._rowUpdaters[path] = sync
-
-        local function snapValue(raw)
-            local snapped = math.clamp(math.floor(raw * invStep + 0.5) / invStep, minV, maxV)
-            if step >= 1 then snapped = math.floor(snapped + 0.5) end
-            return snapped
-        end
-
-        local function nudge(delta)
-            local cur = tonumber(_G.VX.getSetting(path)) or schema.default or minV
-            _G.VX.setSetting(path, snapValue(cur + delta))
-            sync()
-        end
-
-        self:_trackTabConn(minusBtn.MouseButton1Click:Connect(function() nudge(-step) end))
-        self:_trackTabConn(plusBtn.MouseButton1Click:Connect(function() nudge(step) end))
-
-        local dragging = false
-        local function applyX(x)
-            local rel = math.clamp((x - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
-            _G.VX.setSetting(path, snapValue(minV + rel * (maxV - minV)))
-            sync()
-        end
-
-        self:_trackTabConn(track.InputBegan:Connect(function(inp)
-            if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
-                dragging = true
-                applyX(inp.Position.X)
-            end
-        end))
-        self:_trackTabConn(UserInputService.InputChanged:Connect(function(inp)
-            if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
-                applyX(inp.Position.X)
-            end
-        end))
-        self:_trackTabConn(UserInputService.InputEnded:Connect(function(inp)
-            if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
-                dragging = false
-            end
-        end))
+    if self._telFrame and self._telFrame.Visible then
+        local fTemp = 40 + (self.chassis:getTireTemp("front") or 0) * 90
+        local rTemp = 40 + (self.chassis:getTireTemp("rear") or 0) * 90
+        local hpMode = _getSetting("customHorsepower", false) and "Custom" or "Auto"
+        self._telLabels.State.Text = string.format("State:    %s", st)
+        self._telLabels.Speed.Text = string.format("Speed:    %.1f MPH", speedMph)
+        self._telLabels.Power.Text = string.format("Power:    %d HP (%s)", math.floor(hp + 0.5), hpMode)
+        self._telLabels.RPM.Text = string.format("RPM:      %d / %d", math.floor(rpm), maxRpm)
+        self._telLabels.Gear.Text = string.format("Gear:     %s", self._gearLbl.Text)
+        self._telLabels.Boost.Text = string.format("Boost:    %.1f / %.0f PSI", psi, maxPsi)
+        self._telLabels.Throttle.Text = string.format("Throttle: %.0f%% | Brk: %.0f%%", thr * 100, brk * 100)
+        self._telLabels.Slip.Text = string.format("Slip:     %.2f (%s)", self.chassis.slipRatio or 0, spinning and "SPIN" or "GRIP")
+        self._telLabels.Slope.Text = string.format("Slope:    %.1f deg", self.chassis.slopeAngle or 0)
+        self._telLabels.Grip.Text = string.format("Grip:     F:%.2f R:%.2f", self.chassis.combinedFrontGrip or 0, self.chassis.combinedRearGrip or 0)
+        self._telLabels.Tires.Text = string.format("Tires:    F:%.0fC R:%.0fC", fTemp, rTemp)
+        self._telLabels.Brakes.Text = string.format("Brakes:   %.0f C", bDeg)
     end
-end
-
-function Module:_buildDynamics()
-    self:_addSection("Driving Dynamics")
-    self:_addSettingRow("frontGrip", "Front Grip")
-    self:_addSettingRow("rearGrip", "Rear Grip")
-    self:_addSettingRow("drivetrain", "Drivetrain")
-    self:_addSettingRow("brakingPower", "Braking Power")
-    self:_addSettingRow("brakeSpeed", "Brake Speed")
-    self:_addSettingRow("turboStage", "Turbo Stage")
-    self:_addSettingRow("turboCustomMultiplier", "Turbo Multiplier")
-    self:_addSettingRow("throttleUltra", "Throttle Ultra")
-    self:_addSettingRow("weightTransferMode", "Weight Transfer Mode")
-    self:_addSettingRow("weightTransferIntensity", "WT Intensity")
-    self:_addSettingRow("steeringSensitivity", "Steering Sensitivity")
-end
-
-function Module:_buildPhysics()
-    self:_addSection("Physics Simulation")
-    self:_addSettingRow("physicsTiltLevel", "Body Tilt Level")
-
-    local keys = {
-        "torqueCurve", "engineBraking", "engineBrakingStrength",
-        "engineLoad", "engineLoadSensitivity",
-        "aeroDrag", "aeroDownforce", "downforceCoefficient",
-        "weightTransfer", "clutchSimulation", "clutchDuration",
-        "coldStart", "coldStartDuration", "idleHunting", "engineBog",
-        "fuelCutLimiter", "tractionControl", "tractionControlSensitivity",
-        "launchWindow", "telemetryHud", "virtualClutch",
-        "antiLagEnabled", "absEnabled", "brakeFadeEnabled", "tireTempEnabled",
-        "turnSpeed", "maxSteerAngle", "steeringDecay",
-    }
-    for _, key in ipairs(keys) do
-        self:_addSettingRow("physics." .. key, self:_prettyName(key))
-    end
-end
-
-function Module:_buildAudio()
-    self:_addSection("Audio Mix")
-    self:_addSettingRow("masterVolume", "Master Volume")
-    self:_addSettingRow("engineBoost", "Engine Boost")
-    self:_addSettingRow("pitchOffset", "Pitch Offset")
-end
-
-function Module:_buildEngine()
-    self:_addSection("Engine Profile")
-
-    local grid = Instance.new("Frame")
-    grid.Size = UDim2.new(1, 0, 0, 210)
-    grid.BackgroundTransparency = 1
-    grid.Parent = self._scroll
-
-    local gl = Instance.new("UIGridLayout")
-    gl.CellSize = UDim2.new(0.5, -3, 0, 36)
-    gl.CellPadding = UDim2.new(0, 6, 0, 6)
-    gl.Parent = grid
-
-    for i, prof in ipairs(self.profiles:getAll()) do
-        local b = Instance.new("TextButton")
-        b.Text = ""
-        b.Parent = grid
-        _corner(b, 6)
-        _stroke(b, GT3.carbonLine, 0.5)
-
-        local nameLbl = Instance.new("TextLabel")
-        nameLbl.Size = UDim2.new(1, -10, 0, 18)
-        nameLbl.Position = UDim2.new(0, 6, 0, 2)
-        nameLbl.BackgroundTransparency = 1
-        nameLbl.Font = Enum.Font.GothamBold
-        nameLbl.TextSize = 11
-        nameLbl.TextXAlignment = Enum.TextXAlignment.Left
-        nameLbl.Text = prof.name
-        nameLbl.Parent = b
-
-        local subLbl = Instance.new("TextLabel")
-        subLbl.Size = UDim2.new(1, -10, 0, 14)
-        subLbl.Position = UDim2.new(0, 6, 0, 19)
-        subLbl.BackgroundTransparency = 1
-        subLbl.Font = Enum.Font.Code
-        subLbl.TextSize = 10
-        subLbl.TextXAlignment = Enum.TextXAlignment.Left
-        subLbl.Text = string.format("%d RPM | %dG", prof.redlineRPM or 7500, #prof.gearRatios)
-        subLbl.Parent = b
-
-        self._profileCards[i] = { btn = b, nameLbl = nameLbl, subLbl = subLbl }
-        self:_trackTabConn(b.MouseButton1Click:Connect(function()
-            if self:_getSpeed() > 5 then
-                self.ui:notify("ENGINE", "Can't change while moving", GT3.amber, 1.5)
-                return
-            end
-            self.profiles:setCurrent(i)
-        end))
-    end
-    self:_refreshProfileCards()
-
-    self:_addSection("Powertrain & Horsepower")
-    self:_addSettingRow("customHorsepower", "Custom Horsepower")
-    self:_addSettingRow("horsepower", "Horsepower (HP)")
-
-    self:_addSection("Turbo & Backfire")
-    self:_addSettingRow("turboSpoolEnabled", "Turbo Spool Sound")
-    self:_addSettingRow("turboFlutterEnabled", "Turbo Flutter Sound")
-    self:_addSettingRow("turboBlowoffEnabled", "Turbo Blow-Off Sound")
-    self:_addSettingRow("backfireEnabled", "Backfire")
-end
-
-function Module:_buildControls()
-    self:_addSection("Camera")
-    self:_addSettingRow("racingChaseCamera", "Racing Chase Camera")
-    self:_addSettingRow("chaseCameraDistance", "Chase Cam Distance")
-    self:_addSettingRow("chaseCameraRoll", "Chase Cam 3-Axis Roll")
-    self:_addSettingRow("fovDynamicsEnabled", "FOV Dynamics")
-
-    self:_addSection("Controls & Shifting")
-    self:_addSettingRow("topSpeed", "Top Speed")
-    self:_addSettingRow("launchControlEnabled", "Launch Control")
-    self:_addSettingRow("realisticShifting", "Realistic Shifting")
-    self:_addSettingRow("shiftDelay", "Shift Delay")
-    self:_addSettingRow("shiftingJolt", "Shifting Jolt")
-    self:_addSettingRow("vehicleShaking", "Vehicle Shaking")
-    self:_addSettingRow("ghostModeEnabled", "Ghost Mode")
-    self:_addSettingRow("highSpeedSteerReduction", "High Speed Steer Reduction")
-    self:_addSettingRow("reductionFactor", "Reduction Factor")
-    self:_addSettingRow("realisticTurboEnabled", "Realistic Turbo")
-    self:_addSettingRow("videoMode", "Video Mode")
-    self:_addSettingRow("performanceMode", "Performance Mode")
-end
-
-function Module:_buildLights()
-    self:_addSection("Lights")
-    self:_addSettingRow("lightPattern", "Light Pattern")
-    self:_addSettingRow("lightSpeed", "Pattern Speed")
-    self:_addSettingRow("hazardEnabled", "Hazards in Show")
-    self:_addSettingRow("headlightsEnabled", "Headlights in Show")
-
-    self:_addSection("GT3 Live Status")
-    local card = Instance.new("Frame")
-    card.Size = UDim2.new(1, 0, 0, 58)
-    card.BackgroundColor3 = GT3.carbonCard
-    card.Parent = self._scroll
-    _corner(card, 7)
-    _stroke(card, GT3.carbonLine, 0.55)
-
-    local info = Instance.new("TextLabel")
-    info.Size = UDim2.new(1, -16, 1, -10)
-    info.Position = UDim2.new(0, 8, 0, 5)
-    info.BackgroundTransparency = 1
-    info.Font = Enum.Font.Code
-    info.TextSize = 11
-    info.TextXAlignment = Enum.TextXAlignment.Left
-    info.TextYAlignment = Enum.TextYAlignment.Top
-    info.TextColor3 = GT3.text
-    info.Parent = card
-    self._sysInfoLbl = info
-    self:_refreshStatusCard()
 end
 
 function Module:heartbeat()
@@ -1039,14 +842,14 @@ function Module:heartbeat()
 end
 
 function Module:Stop()
+    self:_exitVideoMode()
     self:_clearConns()
-    if self._slideInSound then pcall(function() self._slideInSound:Destroy() end); self._slideInSound = nil end
-    if self._slideOutSound then pcall(function() self._slideOutSound:Destroy() end); self._slideOutSound = nil end
     if self._gui then
         self._gui:Destroy()
         self._gui = nil
     end
-    _G.VX.Panel = nil
+    self.gui = nil
+    _G.VX.UI = nil
 end
 
 return Module
