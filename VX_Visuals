@@ -1,8 +1,11 @@
 --[[
-    VX_Visuals v3.2.3
-    - RacingChaseCamera: Forza/GT-style 3-axis chase camera (-11 deg pitch, roof + road visible,
-      smooth look-ahead, centered 360 orbit look-around with 2s auto-return, speed pullback & anti-clip)
-    - 15s Idle Showcase Camera (active whenever RacingChaseCamera is ON)
+    VX_Visuals v3.2.2
+    - RacingChaseCamera: Ultra-smooth 3-axis car-following chase camera (Pitch, Yaw, Roll),
+      low centered perspective (~15 deg lower angle, car in middle of screen),
+      PC right-click + Mobile touch look-around with 2s post-release smooth auto-return,
+      speed pullback & anti-clip raycast
+    - 15s Idle Showcase Camera (active whenever RacingChaseCamera is ON):
+      4-shot cinematic orbit cycle with smooth dolly transitions, telephoto FOV & seamless drive exit
     - Camera FOV dynamics, RPM vibration, shift/launch jolts, body tilt & exhaust flames
 ]]
 
@@ -17,20 +20,20 @@ local Camera           = workspace.CurrentCamera
 local Module = VX.Framework.Module.new({
     Name = "Visuals",
     Dependencies = { "Core", "Authority", "Powertrain", "DriveSystem" },
-    Version = "3.2.3",
+    Version = "3.2.2",
 })
 
 local STUDS_TO_MPH = 0.626
 local DEFAULT_FOV  = 70
-local BASE_PITCH_RAD = -math.rad(11) -- Classic racing game chase angle (shows roof + road ahead)
+local BASE_PITCH_RAD = -math.rad(6)
 local RECENTER_DELAY = 2.0
 local IDLE_SHOWCASE_DELAY = 15.0
 local SHOWCASE_SHOT_DURATION = 6.5
 
 local SHOWCASE_SHOTS = {
-    { yawStart = 0.65,  yawRate = 0.20, pitch = -math.rad(10), distMult = 0.88, roll = math.rad(3.0),  fov = 62, focusSide = 0.0, focusFwd = 0.5 },
-    { yawStart = 1.35,  yawRate = 0.14, pitch = -math.rad(5),  distMult = 0.74, roll = math.rad(-2.0), fov = 58, focusSide = 0.4, focusFwd = 1.0 },
-    { yawStart = 2.65,  yawRate = 0.18, pitch = -math.rad(14), distMult = 1.02, roll = math.rad(2.5),  fov = 65, focusSide = 0.0, focusFwd = -0.6 },
+    { yawStart = 0.65,  yawRate = 0.20, pitch = -math.rad(6),  distMult = 0.88, roll = math.rad(3.0),  fov = 62, focusSide = 0.0, focusFwd = 0.5 },
+    { yawStart = 1.35,  yawRate = 0.14, pitch = -math.rad(3),  distMult = 0.74, roll = math.rad(-2.0), fov = 58, focusSide = 0.4, focusFwd = 1.0 },
+    { yawStart = 2.65,  yawRate = 0.18, pitch = -math.rad(13), distMult = 1.02, roll = math.rad(2.5),  fov = 65, focusSide = 0.0, focusFwd = -0.6 },
     { yawStart = -1.20, yawRate = 0.16, pitch = -math.rad(20), distMult = 1.18, roll = 0.0,            fov = 68, focusSide = 0.0, focusFwd = 0.0 },
 }
 
@@ -56,6 +59,7 @@ function Module:Construct()
     self._renderBound = false
     self._conns = {}
 
+    -- Racing Chase Camera state
     self._chaseActive = false
     self._chaseRot = nil
     self._chasePos = nil
@@ -68,6 +72,7 @@ function Module:Construct()
     self._orbitTouch = nil
     self._orbitReleaseTime = 0
 
+    -- Idle Showcase state
     self._idleTimer = 0
     self._showcaseActive = false
     self._scShotIndex = 1
@@ -323,6 +328,7 @@ function Module:_updateChaseCamera(dt, handle, carPart, speed)
     local carLook = carCF.LookVector
     local carUp = carCF.UpVector
 
+    -- Blend car nose with forward velocity direction (never flips when stationary or reversing)
     local vel = carPart.AssemblyLinearVelocity
     local velMag = vel.Magnitude
     local desiredLook = carLook
@@ -334,6 +340,7 @@ function Module:_updateChaseCamera(dt, handle, carPart, speed)
         end
     end
 
+    -- All-axis car pitch, yaw & roll following
     local rollWeight = math.clamp(self.core.settings.chaseCameraRoll or 0.7, 0, 1)
     local worldUp = Vector3.new(0, 1, 0)
     local desiredUp
@@ -368,6 +375,7 @@ function Module:_updateChaseCamera(dt, handle, carPart, speed)
         self._chasePos = self._chasePos:Lerp(carCF.Position, posAlpha)
     end
 
+    -- Check idle/stationary state for 15s Auto-Showcase
     local input = _G.VX.Modules and _G.VX.Modules.Input
     local rawThr = input and input:getRawThrottle() or 0
     local rawStr = input and input:getRawSteer() or 0
@@ -392,6 +400,7 @@ function Module:_updateChaseCamera(dt, handle, carPart, speed)
     local camRot, dist, focusPoint
 
     if self._showcaseActive then
+        -- 4-Shot Cinematic Showcase Cycle
         self._scShotTimer = self._scShotTimer + dt
         if self._scShotTimer >= SHOWCASE_SHOT_DURATION then
             self._scShotTimer = 0
@@ -420,10 +429,11 @@ function Module:_updateChaseCamera(dt, handle, carPart, speed)
 
         dist = baseDist * self._scDistMult
         focusPoint = self._chasePos
-            + self._chaseRot.UpVector * 1.25
+            + self._chaseRot.UpVector * 0.9
             + self._chaseRot.RightVector * self._scFocusSide
             + self._chaseRot.LookVector * self._scFocusFwd
     else
+        -- Standard Chase Cam + Smooth Auto-Return after RECENTER_DELAY
         if not self._isOrbiting and (os.clock() - self._orbitReleaseTime) >= RECENTER_DELAY then
             local recenterAlpha = 1 - math.exp(-3.0 * dt)
             self._orbitYaw = self._orbitYaw * (1 - recenterAlpha)
@@ -439,16 +449,12 @@ function Module:_updateChaseCamera(dt, handle, carPart, speed)
         local targetPull = math.clamp(speed / 180, 0, 1) * 2.0
         self._smoothSpeedPull = self._smoothSpeedPull + (targetPull - self._smoothSpeedPull) * (1 - math.exp(-4.0 * dt))
         dist = baseDist + self._smoothSpeedPull
-
-        -- Subtle look-ahead so roof, hood & road ahead are visible (centers onto car when orbiting)
-        local orbitFade = 1 - math.clamp(math.abs(self._orbitYaw) / 1.2, 0, 1)
-        focusPoint = self._chasePos
-            + self._chaseRot.UpVector * 1.30
-            + self._chaseRot.LookVector * (2.0 * orbitFade)
+        focusPoint = self._chasePos + self._chaseRot.UpVector * 0.9
     end
 
     local idealCamPos = focusPoint - camRot.LookVector * dist
 
+    -- Anti-clip raycast excluding vehicle & player character
     local excludes = { handle.root }
     local char = Players.LocalPlayer and Players.LocalPlayer.Character
     if char then table.insert(excludes, char) end
