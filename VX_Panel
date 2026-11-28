@@ -1,7 +1,6 @@
 --[[
     VX_Panel.lua — GT3 Carbon Left-Side Tuning Panel (6 Tabs: Dynamics, Physics, Audio, Engine, Controls, Lights)
-    Version: 3.4.4
-    - Never hides in Video Mode (stays usable alongside Pedals & Steering)
+    Version: 3.4.3
 ]]
 
 local VX = _G.VX
@@ -18,7 +17,7 @@ local UserInputService = game:GetService("UserInputService")
 local Module = VX.Framework.Module.new({
     Name = "Panel",
     Dependencies = { "Core", "Profiles", "Powertrain", "DriveSystem", "Chassis", "UI" },
-    Version = "3.4.4",
+    Version = "3.4.3",
 })
 
 local GT3 = {
@@ -174,6 +173,10 @@ end
 function Module:Start()
     self:_createSounds()
     self:_createPanel()
+
+    if _G.VX.getSetting and _G.VX.getSetting("videoMode") == true then
+        self:setHidden(true)
+    end
 
     self:_trackConn(_G.VX.bus:on("settings.changed", function(evt)
         if evt and evt.path and self._rowUpdaters[evt.path] then
