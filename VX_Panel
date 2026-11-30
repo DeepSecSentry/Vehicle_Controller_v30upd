@@ -1,6 +1,6 @@
 --[[
     VX_Panel.lua — GT3 Carbon Left-Side Tuning Panel (6 Tabs: Dynamics, Physics, Audio, Engine, Controls, Lights)
-    Version: 3.4.4
+    Version: 3.4.5
 ]]
 
 local VX = _G.VX
@@ -17,7 +17,7 @@ local UserInputService = game:GetService("UserInputService")
 local Module = VX.Framework.Module.new({
     Name = "Panel",
     Dependencies = { "Core", "Profiles", "Powertrain", "DriveSystem", "Chassis", "UI" },
-    Version = "3.4.4",
+    Version = "3.4.5",
 })
 
 local GT3 = {
@@ -158,6 +158,7 @@ function Module:Construct()
     self._slideInSound = nil
     self._slideOutSound = nil
     self._lastSysUpdate = 0
+    self._layoutOrder = 0
 end
 
 function Module:Init(deps)
@@ -168,6 +169,28 @@ function Module:Init(deps)
     self.chassis = deps.Chassis
     self.ui = deps.UI
     _G.VX.Panel = self
+
+    -- Self-healing fallback schemas so UI Visibility toggles always appear even if Core was cached
+    local R = _G.VX.registry
+    local fallbackDefs = {
+        { "hideDashboard",    "Hide Dashboard" },
+        { "hideBrookhavenUI", "Hide Brookhaven UI" },
+        { "hideSteeringUI",   "Hide Steering & Pedals" },
+    }
+    for _, item in ipairs(fallbackDefs) do
+        local key, label = item[1], item[2]
+        if _G.VX.settings and _G.VX.settings[key] == nil then
+            _G.VX.settings[key] = false
+        end
+        if R and not R:get("settings", key) then
+            pcall(R.set, R, "settings", key, {
+                type = "boolean",
+                default = false,
+                category = "Controls",
+                label = label,
+            }, "Panel")
+        end
+    end
 end
 
 function Module:Start()
@@ -436,6 +459,7 @@ function Module:_createPanel()
     scroll.Parent = panel
 
     local list = Instance.new("UIListLayout")
+    list.SortOrder = Enum.SortOrder.LayoutOrder
     list.Padding = UDim.new(0, 6)
     list.Parent = scroll
 
@@ -540,6 +564,7 @@ function Module:_switchTab(tabName)
     self._rowUpdaters = {}
     self._profileCards = {}
     self._sysInfoLbl = nil
+    self._layoutOrder = 0
 
     for name, b in pairs(self._tabBtns) do
         local sel = (name == tabName)
@@ -570,8 +595,10 @@ function Module:_switchTab(tabName)
 end
 
 function Module:_addSection(title)
+    self._layoutOrder = self._layoutOrder + 1
     local lbl = Instance.new("TextLabel")
     lbl.Size = UDim2.new(1, 0, 0, 20)
+    lbl.LayoutOrder = self._layoutOrder
     lbl.BackgroundTransparency = 1
     lbl.Font = Enum.Font.GothamBlack
     lbl.TextSize = 10
@@ -595,8 +622,10 @@ function Module:_addSettingRow(path, customLabel)
     local isSegmented = isTurboButtons or (hasOptions and #schema.options <= 5) or (hasLabels and #schema.enumLabels <= 5)
     local isSlider = (t == "number_range" or t == "number_stepped" or t == "float" or t == "int") and not isSegmented
 
+    self._layoutOrder = self._layoutOrder + 1
     local row = Instance.new("Frame")
     row.Size = UDim2.new(1, 0, 0, isSlider and 56 or (isSegmented and 58 or 38))
+    row.LayoutOrder = self._layoutOrder
     row.BackgroundColor3 = GT3.carbonCard
     row.Parent = self._scroll
     _corner(row, 7)
@@ -616,8 +645,8 @@ function Module:_addSettingRow(path, customLabel)
 
     if isBool then
         local switch = Instance.new("TextButton")
-        switch.Size = UDim2.new(0, 48, 0, 22)
-        switch.Position = UDim2.new(1, -58, 0, 8)
+        switch.Size = UDim2.new(0, 58, 0, 22)
+        switch.Position = UDim2.new(1, -68, 0, 8)
         switch.BackgroundColor3 = GT3.carbon
         switch.Text = ""
         switch.Parent = row
@@ -627,19 +656,33 @@ function Module:_addSettingRow(path, customLabel)
         knob.Size = UDim2.new(0, 16, 0, 16)
         knob.Position = UDim2.new(0, 3, 0, 3)
         knob.BackgroundColor3 = GT3.text
+        knob.ZIndex = 2
         knob.Parent = switch
         _corner(knob, 8)
+
+        local stateLbl = Instance.new("TextLabel")
+        stateLbl.Size = UDim2.new(1, -24, 1, 0)
+        stateLbl.Position = UDim2.new(0, 22, 0, 0)
+        stateLbl.BackgroundTransparency = 1
+        stateLbl.Font = Enum.Font.GothamBlack
+        stateLbl.TextSize = 9
+        stateLbl.TextColor3 = GT3.muted
+        stateLbl.Text = "OFF"
+        stateLbl.Parent = switch
 
         local function sync(animate)
             local v = _G.VX.getSetting(path) == true
             local targetBg = v and GT3.green or GT3.carbon
-            local targetPos = v and UDim2.new(1, -19, 0, 3) or UDim2.new(0, 3, 0, 3)
+            local targetKnob = v and UDim2.new(1, -19, 0, 3) or UDim2.new(0, 3, 0, 3)
+            stateLbl.Text = v and "ON" or "OFF"
+            stateLbl.TextColor3 = v and GT3.carbonDeep or GT3.muted
+            stateLbl.Position = v and UDim2.new(0, 4, 0, 0) or UDim2.new(0, 22, 0, 0)
             if animate then
                 TweenService:Create(switch, TweenInfo.new(0.14), { BackgroundColor3 = targetBg }):Play()
-                TweenService:Create(knob, TweenInfo.new(0.14), { Position = targetPos }):Play()
+                TweenService:Create(knob, TweenInfo.new(0.14), { Position = targetKnob }):Play()
             else
                 switch.BackgroundColor3 = targetBg
-                knob.Position = targetPos
+                knob.Position = targetKnob
             end
         end
         sync(false)
@@ -920,8 +963,10 @@ end
 function Module:_buildEngine()
     self:_addSection("Engine Profile")
 
+    self._layoutOrder = self._layoutOrder + 1
     local grid = Instance.new("Frame")
     grid.Size = UDim2.new(1, 0, 0, 210)
+    grid.LayoutOrder = self._layoutOrder
     grid.BackgroundTransparency = 1
     grid.Parent = self._scroll
 
@@ -1013,8 +1058,10 @@ function Module:_buildLights()
     self:_addSettingRow("headlightsEnabled", "Headlights in Show")
 
     self:_addSection("GT3 Live Status")
+    self._layoutOrder = self._layoutOrder + 1
     local card = Instance.new("Frame")
     card.Size = UDim2.new(1, 0, 0, 58)
+    card.LayoutOrder = self._layoutOrder
     card.BackgroundColor3 = GT3.carbonCard
     card.Parent = self._scroll
     _corner(card, 7)
