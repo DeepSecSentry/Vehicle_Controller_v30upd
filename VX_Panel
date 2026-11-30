@@ -1,6 +1,6 @@
 --[[
     VX_Panel.lua — GT3 Carbon Left-Side Tuning Panel (6 Tabs: Dynamics, Physics, Audio, Engine, Controls, Lights)
-    Version: 3.4.3
+    Version: 3.4.4
 ]]
 
 local VX = _G.VX
@@ -17,7 +17,7 @@ local UserInputService = game:GetService("UserInputService")
 local Module = VX.Framework.Module.new({
     Name = "Panel",
     Dependencies = { "Core", "Profiles", "Powertrain", "DriveSystem", "Chassis", "UI" },
-    Version = "3.4.3",
+    Version = "3.4.4",
 })
 
 local GT3 = {
@@ -173,10 +173,6 @@ end
 function Module:Start()
     self:_createSounds()
     self:_createPanel()
-
-    if _G.VX.getSetting and _G.VX.getSetting("videoMode") == true then
-        self:setHidden(true)
-    end
 
     self:_trackConn(_G.VX.bus:on("settings.changed", function(evt)
         if evt and evt.path and self._rowUpdaters[evt.path] then
@@ -990,6 +986,11 @@ function Module:_buildControls()
     self:_addSettingRow("chaseCameraRoll", "Chase Cam 3-Axis Roll")
     self:_addSettingRow("fovDynamicsEnabled", "FOV Dynamics")
 
+    self:_addSection("UI Visibility")
+    self:_addSettingRow("hideDashboard", "Hide Dashboard")
+    self:_addSettingRow("hideBrookhavenUI", "Hide Brookhaven UI")
+    self:_addSettingRow("hideSteeringUI", "Hide Steering & Pedals")
+
     self:_addSection("Controls & Shifting")
     self:_addSettingRow("topSpeed", "Top Speed")
     self:_addSettingRow("launchControlEnabled", "Launch Control")
@@ -1001,7 +1002,6 @@ function Module:_buildControls()
     self:_addSettingRow("highSpeedSteerReduction", "High Speed Steer Reduction")
     self:_addSettingRow("reductionFactor", "Reduction Factor")
     self:_addSettingRow("realisticTurboEnabled", "Realistic Turbo")
-    self:_addSettingRow("videoMode", "Video Mode")
     self:_addSettingRow("performanceMode", "Performance Mode")
 end
 
