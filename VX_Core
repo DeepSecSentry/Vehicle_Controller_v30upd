@@ -1,8 +1,7 @@
 --[[
-    VX_Core v3.2.1
-    - Preserves all v3.2.0 settings, config, migration, and schemas
-    - Added: racingChaseCamera, chaseCameraDistance, chaseCameraRoll
-    - Turbo: 3 stages (1/2/3) -> seat.Turbo = "21"/"42"/"78"
+    VX_Core v3.2.2
+    - Removed videoMode; replaced with hideDashboard, hideBrookhavenUI, hideSteeringUI (default false)
+    - Preserves all settings, config, racingChaseCamera, customHorsepower, turboStages & migration
 ]]
 
 local VX = _G.VX
@@ -11,11 +10,11 @@ if not VX or not VX.Framework then error("VX_Core requires VX_Kernel") end
 local Module = VX.Framework.Module.new({
     Name = "Core",
     Dependencies = {},
-    Version = "3.2.1",
+    Version = "3.2.2",
 })
 
 function Module:Construct()
-    self._moduleVersion = "20.3.0"
+    self._moduleVersion = "20.4.0"
     self.settings = self:_defaultSettings()
     self.config   = self:_defaultConfig()
     self:_migrateLegacy()
@@ -23,8 +22,8 @@ end
 
 function Module:_defaultSettings()
     return {
-        _version = "20.3.0",
-        _schemaVersion = 6,
+        _version = "20.4.0",
+        _schemaVersion = 7,
 
         masterVolume = 1.0,
         topSpeed = 100,
@@ -60,7 +59,9 @@ function Module:_defaultSettings()
         physicsTiltLevel = "Off",
 
         throttleUltra = false,
-        videoMode = false,
+        hideDashboard = false,
+        hideBrookhavenUI = false,
+        hideSteeringUI = false,
 
         launchControlEnabled = false,
         realisticShifting = false,
@@ -231,6 +232,7 @@ function Module:_migrateLegacy()
         self.settings.brakeBias = nil
         self.settings.brakeBiasIntensity = nil
         self.settings.driftStrength = nil
+        self.settings.videoMode = nil
         print("[VX] Preserved existing settings, dropped deprecated keys")
         return
     end
@@ -239,7 +241,7 @@ function Module:_migrateLegacy()
     for k, v in pairs(old) do
         if k ~= "brakeBiasEnabled" and k ~= "brakeBias"
            and k ~= "brakeBiasIntensity" and k ~= "driftStrength"
-           and self.settings[k] ~= nil then
+           and k ~= "videoMode" and self.settings[k] ~= nil then
             self.settings[k] = v
         end
     end
@@ -343,7 +345,9 @@ function Module:_registerCoreSchema()
     reg("chaseCameraRoll",          { type="number_range",   default=0.7, min=0.0, max=1.0, step=0.1, category="Controls",   label="Chase Cam 3-Axis Roll", requires={"racingChaseCamera"} })
     reg("physicsTiltLevel",         { type="enum",           default="Off", options={"Off","Low","Medium","High","Extreme"}, category="Physics", label="Body Tilt Level" })
     reg("throttleUltra",            { type="boolean",        default=false, category="Dynamics",    label="Throttle Ultra" })
-    reg("videoMode",                { type="boolean",        default=false, category="Controls",    label="Video Mode" })
+    reg("hideDashboard",            { type="boolean",        default=false, category="Controls",    label="Hide Dashboard" })
+    reg("hideBrookhavenUI",         { type="boolean",        default=false, category="Controls",    label="Hide Brookhaven UI" })
+    reg("hideSteeringUI",           { type="boolean",        default=false, category="Controls",    label="Hide Steering & Pedals" })
     reg("launchControlEnabled",     { type="boolean",        default=false, category="Controls",    label="Launch Control" })
     reg("realisticShifting",        { type="boolean",        default=false, category="Controls",    label="Realistic Shifting" })
     reg("shiftDelay",               { type="boolean",        default=false, category="Controls",    label="Shift Delay" })
@@ -353,7 +357,7 @@ function Module:_registerCoreSchema()
     reg("weightTransferIntensity",  { type="number_range",   default=0.30, min=0.05, max=0.6, step=0.05, category="Dynamics", label="WT Intensity" })
     reg("lightPattern",             { type="enum",           default="Off", options={"Off","Strobe","Double Strobe","Triple Strobe","Pulse","Slow Pulse","Heartbeat","Police","Fast Police","Random"}, category="Lights", label="Light Pattern" })
     reg("lightSpeed",               { type="number_stepped", default=1, min=1, max=10, step=1,        category="Lights",    label="Light Speed" })
-    reg("hazardEnabled",            { type="boolean",        default=true,  category="Lights",      label="Hazards in Light Show" })
+    reg("hazardEnabled",            { type="boolean",        default=true,  category="Lights",      label="Hazards in Show" })
     reg("headlightsEnabled",        { type="boolean",        default=true,  category="Lights",      label="Headlights in Show" })
     reg("ghostModeEnabled",         { type="boolean",        default=false, category="Controls",    label="Ghost Mode" })
     reg("performanceMode",          { type="enum",           default="auto", options={"auto","low","normal","high"}, category="Controls", label="Performance Mode" })
