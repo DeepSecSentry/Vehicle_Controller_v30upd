@@ -24,8 +24,8 @@ local Module = VX.Framework.Module.new({
 })
 
 local STUDS_TO_MPH = 0.626
-local DEFAULT_FOV  = 70
-local BASE_PITCH_RAD = -math.rad(6)
+local DEFAULT_FOV  = 80
+local BASE_PITCH_RAD = -math.rad(10)
 local RECENTER_DELAY = 2.0
 local IDLE_SHOWCASE_DELAY = 15.0
 local SHOWCASE_SHOT_DURATION = 6.5
