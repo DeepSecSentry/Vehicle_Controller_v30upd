@@ -1,23 +1,23 @@
 --[[
-    VX_Authority v3.0.2
+    VX_Authority v3.0.3
     - Kills ONLY VehicleSteering (physics writer)
-    - Leaves VehicleControls running → pedals exist and respond
-    - Forces pedal UI visible
+    - Leaves VehicleControls running -> pedals exist and respond
+    - Forces pedal UI visible (unless hideSteeringUI is enabled)
     - Verifies every 1.5s
 ]]
 
 local VX = _G.VX
 if not VX or not VX.Framework then error("VX_Authority requires VX_Kernel") end
 
-local CS        = game:GetService("CollectionService")
-local Players   = game:GetService("Players")
+local CS         = game:GetService("CollectionService")
+local Players    = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local Player    = Players.LocalPlayer
+local Player     = Players.LocalPlayer
 
 local Module = VX.Framework.Module.new({
     Name = "Authority",
     Dependencies = { "Core" },
-    Version = "3.0.2",
+    Version = "3.0.3",
 })
 
 local ALIASES = {
@@ -204,36 +204,32 @@ end
 function Module:_killGamePhysics(handle)
     local root = handle.root
 
-    -- Remove ONLY VehicleSteering tag (physics writer)
     pcall(function()
         CS:RemoveTag(root, "VehicleSteering")
     end)
 
-    -- DO NOT remove VehicleControls tag — we want pedals to keep working.
-    -- VehicleControls only writes attribute values, which are ignored
-    -- because VehicleSteering (the reader) is dead.
-
-    -- Kill ONLY VehicleSteering connections
     local killed = 0
     if self._getConnections and self._debugInfo then
-        local conns = self._getConnections(RunService.Heartbeat)
-        if conns then
-            for _, conn in ipairs(conns) do
-                local fn = nil
-                pcall(function() fn = conn.Function end)
-                if fn then
-                    local info = nil
-                    pcall(function() info = self._debugInfo(fn) end)
-                    if info and info.source then
-                        local src = tostring(info.source)
-                        if src:find("VehicleSteering") and not src:find("VehicleControls") then
-                            pcall(function() conn:Disconnect() end)
-                            killed = killed + 1
+        pcall(function()
+            local conns = self._getConnections(RunService.Heartbeat)
+            if conns then
+                for _, conn in ipairs(conns) do
+                    local fn = nil
+                    pcall(function() fn = conn.Function end)
+                    if fn then
+                        local info = nil
+                        pcall(function() info = self._debugInfo(fn) end)
+                        if info and info.source then
+                            local src = tostring(info.source)
+                            if src:find("VehicleSteering") and not src:find("VehicleControls") then
+                                pcall(function() conn:Disconnect() end)
+                                killed = killed + 1
+                            end
                         end
                     end
                 end
             end
-        end
+        end)
     end
 
     print("[VX] Authority: killed " .. killed .. " VehicleSteering connections")
@@ -252,13 +248,14 @@ function Module:_forcePedalsVisible()
 
         vc.Visible = true
 
+        local hideSteer = (_G.VX and _G.VX.getSetting and _G.VX.getSetting("hideSteeringUI") == true)
         local ctrls = vc:FindFirstChild("Controls")
         if ctrls then
             ctrls.Visible = true
             local pedals = ctrls:FindFirstChild("Pedals")
-            if pedals then pedals.Visible = true end
+            if pedals then pedals.Visible = not hideSteer end
             local steering = ctrls:FindFirstChild("Steering")
-            if steering then steering.Visible = true end
+            if steering then steering.Visible = not hideSteer end
             local buttons = ctrls:FindFirstChild("Buttons")
             if buttons then buttons.Visible = false end
         end
@@ -390,14 +387,12 @@ function Module:verify()
         return
     end
 
-    -- Only check VehicleSteering tag reappearing
     if CS:HasTag(root, "VehicleSteering") then
         pcall(function() CS:RemoveTag(root, "VehicleSteering") end)
         _G.VX.bus:emit("authority.verified", { recovered = true })
         warn("[VX] Authority: VehicleSteering tag reappeared — re-killed")
     end
 
-    -- Kill any new VehicleSteering connections
     if self._getConnections and self._debugInfo then
         pcall(function()
             local conns = self._getConnections(RunService.Heartbeat)
@@ -420,7 +415,6 @@ function Module:verify()
         end)
     end
 
-    -- Re-force pedals visible
     self:_forcePedalsVisible()
 end
 
