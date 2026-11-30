@@ -1,6 +1,6 @@
 --[[
-    VX_UI.lua — GT3 Carbon Middle-Bottom Dashboard, Telemetry (F2), Diagnostics (F3) & Video Mode (F4)
-    Version: 3.4.1 (Aligned to VX_Core v3.2.0 + VX_Authority v3.0.2 + VX_Powertrain v3.5.0 + VX_DriveSystem v3.5.1)
+    VX_UI.lua — GT3 Carbon Middle-Bottom Dashboard, Telemetry (F2), Diagnostics (F3) & Granular UI Hiding
+    Version: 3.5.0 (Replaced VideoMode with hideDashboard, hideBrookhavenUI keep-list & hideSteeringUI)
 ]]
 
 local VX = _G.VX
@@ -16,7 +16,7 @@ local UserInputService = game:GetService("UserInputService")
 local Module = VX.Framework.Module.new({
     Name = "UI",
     Dependencies = { "Core", "Profiles", "Powertrain", "DriveSystem", "Chassis", "VehicleState" },
-    Version = "3.4.1",
+    Version = "3.5.0",
 })
 
 local GT3 = {
@@ -88,12 +88,15 @@ function Module:Construct()
     self._shiftLeds = {}
     self._telLabels = {}
     self._diagLabels = {}
-    self._hiddenGuis = {}
+    self._hiddenBrookhaven = {}
+    self._hiddenScreenGuis = {}
+    self._hiddenSteering = {}
+    self._mghDescConn = nil
+    self._lastUiEnforce = 0
     self._diagOpen = false
     self._lastDiagUpdate = 0
     self._lastAbsCount = 0
     self._lastAbsTime = 0
-    self._videoMode = false
 end
 
 function Module:Init(deps)
@@ -114,6 +117,12 @@ function Module:Start()
         if evt.to == "Ready" then
             local prof = self.profiles:current()
             self:notify("GT3 TELEMETRY", (prof and prof.name or "Engine") .. " Online", GT3.amber, 2.4)
+            if _getSetting("hideBrookhavenUI", false) then
+                task.delay(0.15, function() self:_enforceBrookhavenHide() end)
+            end
+            if _getSetting("hideSteeringUI", false) then
+                task.delay(0.15, function() self:_applySteeringUI(true) end)
+            end
         elseif evt.to == "Disabled" then
             if self._dash then self._dash.Visible = false end
         end
@@ -155,13 +164,13 @@ function Module:Start()
     self:_trackConn(_G.VX.bus:on("settings.changed", function(evt)
         if not evt then return end
         if evt.path == "physics.telemetryHud" and self._telFrame then
-            self._telFrame.Visible = (evt.new == true) and not self._videoMode
-        elseif evt.path == "videoMode" then
-            if evt.new == true then
-                self:_enterVideoMode()
-            else
-                self:_exitVideoMode()
-            end
+            self._telFrame.Visible = (evt.new == true)
+        elseif evt.path == "hideDashboard" then
+            self:_applyDashboardHidden(evt.new == true)
+        elseif evt.path == "hideBrookhavenUI" then
+            self:_applyBrookhavenUI(evt.new == true)
+        elseif evt.path == "hideSteeringUI" then
+            self:_applySteeringUI(evt.new == true)
         end
     end))
 
@@ -171,8 +180,6 @@ function Module:Start()
             self:toggleTelemetry()
         elseif input.KeyCode == Enum.KeyCode.F3 then
             self:toggleDiagnostics()
-        elseif input.KeyCode == Enum.KeyCode.F4 then
-            self:toggleVideoMode()
         end
     end))
 
@@ -204,10 +211,149 @@ function Module:_createGui()
     self:_createTelemetry(gui)
     self:_createDiagnostics(gui)
 
-    if _getSetting("videoMode", false) then
-        self:_enterVideoMode()
+    if _getSetting("hideDashboard", false) then
+        self:_applyDashboardHidden(true)
+    end
+    if _getSetting("hideBrookhavenUI", false) then
+        self:_applyBrookhavenUI(true)
+    end
+    if _getSetting("hideSteeringUI", false) then
+        self:_applySteeringUI(true)
     end
 end
+
+-- ==================== UI VISIBILITY CONTROLS ====================
+
+function Module:_applyDashboardHidden(hide)
+    if self._dash and hide then
+        self._dash.Visible = false
+    end
+    if self._notifContainer then
+        self._notifContainer.Visible = not hide
+    end
+end
+
+function Module:_buildBrookhavenKeepSet(handler)
+    local keep = {}
+    if not handler then return keep end
+    local vc = handler:FindFirstChild("VehicleControls")
+    if not vc then return keep end
+    keep[vc] = true
+    local ctrls = vc:FindFirstChild("Controls")
+    if not ctrls then return keep end
+    keep[ctrls] = true
+    for _, folderName in ipairs({ "Pedals", "Steering" }) do
+        local sub = ctrls:FindFirstChild(folderName)
+        if sub then
+            keep[sub] = true
+            for _, d in ipairs(sub:GetDescendants()) do
+                keep[d] = true
+            end
+        end
+    end
+    return keep
+end
+
+function Module:_enforceBrookhavenHide()
+    if not _getSetting("hideBrookhavenUI", false) then return end
+    local player = Players.LocalPlayer
+    local pg = player and player:FindFirstChild("PlayerGui")
+    if not pg then return end
+
+    for _, child in ipairs(pg:GetChildren()) do
+        if child:IsA("ScreenGui")
+            and child ~= self._gui
+            and child.Name ~= "VX_Panel"
+            and child.Name ~= "VX_CommunityNotice"
+            and child.Name ~= "MainGUIHandler"
+            and child.Name ~= "TouchGui" then
+            if self._hiddenScreenGuis[child] == nil then
+                self._hiddenScreenGuis[child] = child.Enabled
+            end
+            child.Enabled = false
+        end
+    end
+
+    local handler = pg:FindFirstChild("MainGUIHandler")
+    if not handler then return end
+    local keep = self:_buildBrookhavenKeepSet(handler)
+    for _, desc in ipairs(handler:GetDescendants()) do
+        if desc:IsA("GuiObject") and not keep[desc] then
+            if self._hiddenBrookhaven[desc] == nil then
+                self._hiddenBrookhaven[desc] = desc.Visible
+            end
+            if desc.Visible then
+                desc.Visible = false
+            end
+        end
+    end
+end
+
+function Module:_applyBrookhavenUI(hide)
+    if self._mghDescConn then
+        self._mghDescConn:Disconnect()
+        self._mghDescConn = nil
+    end
+
+    if hide then
+        self:_enforceBrookhavenHide()
+        local pg = Players.LocalPlayer and Players.LocalPlayer:FindFirstChild("PlayerGui")
+        local handler = pg and pg:FindFirstChild("MainGUIHandler")
+        if handler then
+            self._mghDescConn = handler.DescendantAdded:Connect(function()
+                if _getSetting("hideBrookhavenUI", false) then
+                    task.defer(function() self:_enforceBrookhavenHide() end)
+                end
+            end)
+        end
+    else
+        for obj, origVis in pairs(self._hiddenBrookhaven) do
+            if obj and obj.Parent then
+                pcall(function() obj.Visible = origVis end)
+            end
+        end
+        self._hiddenBrookhaven = {}
+
+        for gui, origEn in pairs(self._hiddenScreenGuis) do
+            if gui and gui.Parent then
+                pcall(function() gui.Enabled = origEn end)
+            end
+        end
+        self._hiddenScreenGuis = {}
+    end
+end
+
+function Module:_applySteeringUI(hide)
+    local pg = Players.LocalPlayer and Players.LocalPlayer:FindFirstChild("PlayerGui")
+    local handler = pg and pg:FindFirstChild("MainGUIHandler")
+    local vc = handler and handler:FindFirstChild("VehicleControls")
+    local ctrls = vc and vc:FindFirstChild("Controls")
+    if not ctrls then return end
+
+    for _, name in ipairs({ "Pedals", "Steering" }) do
+        local sub = ctrls:FindFirstChild(name)
+        if sub and sub:IsA("GuiObject") then
+            if hide then
+                if self._hiddenSteering[sub] == nil then
+                    self._hiddenSteering[sub] = sub.Visible
+                end
+                sub.Visible = false
+            else
+                local orig = self._hiddenSteering[sub]
+                if orig ~= nil then
+                    sub.Visible = orig
+                else
+                    sub.Visible = true
+                end
+            end
+        end
+    end
+    if not hide then
+        self._hiddenSteering = {}
+    end
+end
+
+-- ==================== DASHBOARD & OVERLAYS ====================
 
 function Module:_createDashboard(gui)
     local dash = Instance.new("Frame")
@@ -332,7 +478,7 @@ function Module:_createDashboard(gui)
     rpmLbl.TextSize = 12
     rpmLbl.TextXAlignment = Enum.TextXAlignment.Right
     rpmLbl.TextColor3 = GT3.muted
-    rpmLbl.Text = "900 RPM"
+    rpmLbl.Text = "800 RPM"
     rpmLbl.Parent = dash
     self._rpmLbl = rpmLbl
 
@@ -446,7 +592,7 @@ function Module:_createNotifications(gui)
 end
 
 function Module:notify(titleOrMsg, msgOrDuration, color, duration)
-    if not self._notifContainer or self._videoMode then return end
+    if not self._notifContainer or _getSetting("hideDashboard", false) then return end
 
     local title, msg, accent, dur
     if msgOrDuration == nil or type(msgOrDuration) == "number" then
@@ -553,8 +699,7 @@ function Module:_createTelemetry(gui)
 end
 
 function Module:toggleTelemetry()
-    local nextVal = not _getSetting("physics.telemetryHud", false)
-    _setSetting("physics.telemetryHud", nextVal)
+    _setSetting("physics.telemetryHud", not _getSetting("physics.telemetryHud", false))
 end
 
 function Module:_createDiagnostics(gui)
@@ -600,7 +745,7 @@ end
 function Module:toggleDiagnostics()
     self._diagOpen = not self._diagOpen
     if self._diagFrame then
-        self._diagFrame.Visible = self._diagOpen and not self._videoMode
+        self._diagFrame.Visible = self._diagOpen
     end
 end
 
@@ -635,147 +780,106 @@ function Module:_refreshDiagnostics()
     end
 end
 
-function Module:toggleVideoMode()
-    _setSetting("videoMode", not _getSetting("videoMode", false))
-end
-
-function Module:_enterVideoMode()
-    if self._videoMode then return end
-    self._videoMode = true
-    self._hiddenGuis = {}
-
-    if self._dash then self._dash.Visible = false end
-    if self._notifContainer then self._notifContainer.Visible = false end
-    if self._telFrame then self._telFrame.Visible = false end
-    if self._diagFrame then self._diagFrame.Visible = false end
-
-    local player = Players.LocalPlayer
-    local pg = player and player:FindFirstChild("PlayerGui")
-    if pg then
-        for _, child in ipairs(pg:GetChildren()) do
-            if child:IsA("ScreenGui") and child ~= self._gui and child.Name ~= "VX_Panel" then
-                self._hiddenGuis[child] = child.Enabled
-                child.Enabled = false
-            end
-        end
-    end
-
-    if _G.VX.Panel and type(_G.VX.Panel.setHidden) == "function" then
-        _G.VX.Panel:setHidden(true)
-    end
-end
-
-function Module:_exitVideoMode()
-    if not self._videoMode then return end
-    self._videoMode = false
-
-    for gui, wasEnabled in pairs(self._hiddenGuis) do
-        if gui and gui.Parent then
-            gui.Enabled = wasEnabled
-        end
-    end
-    self._hiddenGuis = {}
-
-    if self._notifContainer then self._notifContainer.Visible = true end
-    if self._telFrame then self._telFrame.Visible = _getSetting("physics.telemetryHud", false) end
-    if self._diagFrame then self._diagFrame.Visible = self._diagOpen end
-
-    if _G.VX.Panel and type(_G.VX.Panel.setHidden) == "function" then
-        _G.VX.Panel:setHidden(false)
-    end
-end
-
 function Module:_update()
-    if not self._dash then return end
-    local st = self.state:getVehicleState()
-    local active = (st ~= "Disabled" and st ~= "Exiting") and not self._videoMode
-    self._dash.Visible = active
+    local now = os.clock()
+    if _getSetting("hideBrookhavenUI", false) and (now - self._lastUiEnforce >= 0.4) then
+        self._lastUiEnforce = now
+        self:_enforceBrookhavenHide()
+    end
 
     if self._diagFrame and self._diagFrame.Visible then
         self:_refreshDiagnostics()
     end
-    if not active then return end
+
+    if not self._dash then return end
+    local st = self.state:getVehicleState()
+    local dashAllowed = (st ~= "Disabled" and st ~= "Exiting") and not _getSetting("hideDashboard", false)
+    self._dash.Visible = dashAllowed
+
+    local telVisible = self._telFrame and self._telFrame.Visible
+    if not dashAllowed and not telVisible then return end
 
     local auth = _G.VX.Authority
     local handle = auth and auth:getHandle()
     local velPart = handle and ((handle.root and handle.root.PrimaryPart) or handle.platform or handle.chassis or handle.seat)
     local rawSpeed = velPart and velPart.AssemblyLinearVelocity.Magnitude or 0
     local speedMph = rawSpeed * 0.626
-    self._speedLbl.Text = tostring(math.floor(speedMph + 0.5))
-
     local gear = self.powertrain:getGear()
-    self._gearLbl.Text = (gear == -1) and "R" or ((gear == 0) and "N" or tostring(gear))
-
+    local gearText = (gear == -1) and "R" or ((gear == 0) and "N" or tostring(gear))
     local prof = self.profiles:current()
     local maxRpm = (prof and prof.maxRPM) or 8500
     local redline = (prof and prof.redlineRPM) or 8200
-    local rpm = self.powertrain:getRPM() or 900
-    local pct = math.clamp(rpm / maxRpm, 0, 1)
-    local redPct = math.clamp(redline / maxRpm, 0.5, 0.98)
-
-    self._rpmLbl.Text = string.format("%d RPM", math.floor(rpm))
-    self._rpmFill.Size = UDim2.new(pct, 0, 1, 0)
-    self._rpmFill.BackgroundColor3 = (rpm >= redline * 0.96) and GT3.crimson or ((rpm >= redline * 0.82) and GT3.amber or GT3.green)
-    self._redMark.Position = UDim2.new(redPct, 0, 0, -1)
-
-    local ledPct = math.clamp((rpm - prof.idleRPM) / math.max(1, redline - prof.idleRPM), 0, 1)
-    local litCount = math.floor(ledPct * 12 + 0.3)
-    local flashRed = (rpm >= redline * 0.96) and ((os.clock() * 14) % 1 > 0.5)
-    for i = 1, 12 do
-        local led = self._shiftLeds[i]
-        if flashRed then
-            led.BackgroundColor3 = GT3.crimson
-        elseif i <= litCount then
-            led.BackgroundColor3 = (i >= 10) and GT3.crimson or ((i >= 6) and GT3.amber or GT3.green)
-        else
-            led.BackgroundColor3 = GT3.carbonCard
-        end
-    end
-
+    local rpm = self.powertrain:getRPM() or 800
     local psi = self.drive:getBoost() or 0
     local stg = _getSetting("turboStage", 1)
     local customMult = _getSetting("turboCustomMultiplier", 1.0)
     local stageCfg = self.core.config and self.core.config.turboStages and self.core.config.turboStages[stg]
     local maxPsi = ((stageCfg and stageCfg.targetBoostPSI) or 21) * customMult
-    self._boostLbl.Text = string.format("%.1f PSI", psi)
-    self._boostFill.Size = UDim2.new(math.clamp(psi / math.max(1, maxPsi), 0, 1), 0, 1, 0)
-
     local smoothed = self.powertrain:getSmoothedThrottle() or 0
     local thr = math.max(0, smoothed)
     local brk = math.max(0, -smoothed)
-    self._thrFill.Size = UDim2.new(math.clamp(thr, 0, 1), 0, 1, 0)
-    self._brkFill.Size = UDim2.new(math.clamp(brk, 0, 1), 0, 1, 0)
-
-    local dt = _getSetting("drivetrain", "AWD")
-    local dm = string.upper(tostring(_getSetting("weightTransferMode", "Normal")))
-    local hp = (self.drive.getHorsepower and self.drive:getHorsepower()) or 0
-    self._metaLbl.Text = string.format("%s | %s | STG %d | %dHP | %s", dt, dm, stg, math.floor(hp + 0.5), prof and prof.name or "Default")
-
-    local absCount = self.drive._absActivations or 0
-    if absCount > self._lastAbsCount then
-        self._lastAbsCount = absCount
-        self._lastAbsTime = os.clock()
-    end
-    local absLive = (os.clock() - self._lastAbsTime) < 0.35
-
     local spinning = self.chassis.spinActive == true
-    local flags = {}
-    if _getSetting("physics.tractionControl", false) and spinning then table.insert(flags, "TCS") end
-    if absLive then table.insert(flags, "ABS") end
-    if self.powertrain:isRevLimiting() then table.insert(flags, "REV") end
-    if self.powertrain:isTwostepActive() then table.insert(flags, "2-STEP") end
-    if self.powertrain:getShiftState() == "open" then table.insert(flags, "CLUTCH") end
-    if self.powertrain:getLaunchState() == "holding" then table.insert(flags, "LAUNCH") end
-    if spinning then table.insert(flags, "SLIP") end
-    self._flagsLbl.Text = table.concat(flags, " • ")
-    self._flagsLbl.TextColor3 = spinning and GT3.amber or GT3.green
-
     local bNorm = math.clamp(self.drive.brakeTemp or 0, 0, 1)
     local bDeg = 60 + bNorm * 640
-    self._brakeTempLbl.Text = string.format("BRK %.0fC", bDeg)
-    self._brakeTempLbl.TextColor3 = (bNorm >= 0.75) and GT3.crimson or ((bNorm >= 0.45) and GT3.amber or GT3.muted)
+    local hp = (self.drive.getHorsepower and self.drive:getHorsepower()) or 0
 
-    if self._telFrame and self._telFrame.Visible then
+    if dashAllowed then
+        self._speedLbl.Text = tostring(math.floor(speedMph + 0.5))
+        self._gearLbl.Text = gearText
+
+        local pct = math.clamp(rpm / maxRpm, 0, 1)
+        local redPct = math.clamp(redline / maxRpm, 0.5, 0.98)
+        self._rpmLbl.Text = string.format("%d RPM", math.floor(rpm))
+        self._rpmFill.Size = UDim2.new(pct, 0, 1, 0)
+        self._rpmFill.BackgroundColor3 = (rpm >= redline * 0.96) and GT3.crimson or ((rpm >= redline * 0.82) and GT3.amber or GT3.green)
+        self._redMark.Position = UDim2.new(redPct, 0, 0, -1)
+
+        local ledPct = math.clamp((rpm - prof.idleRPM) / math.max(1, redline - prof.idleRPM), 0, 1)
+        local litCount = math.floor(ledPct * 12 + 0.3)
+        local flashRed = (rpm >= redline * 0.96) and ((now * 14) % 1 > 0.5)
+        for i = 1, 12 do
+            local led = self._shiftLeds[i]
+            if flashRed then
+                led.BackgroundColor3 = GT3.crimson
+            elseif i <= litCount then
+                led.BackgroundColor3 = (i >= 10) and GT3.crimson or ((i >= 6) and GT3.amber or GT3.green)
+            else
+                led.BackgroundColor3 = GT3.carbonCard
+            end
+        end
+
+        self._boostLbl.Text = string.format("%.1f PSI", psi)
+        self._boostFill.Size = UDim2.new(math.clamp(psi / math.max(1, maxPsi), 0, 1), 0, 1, 0)
+        self._thrFill.Size = UDim2.new(math.clamp(thr, 0, 1), 0, 1, 0)
+        self._brkFill.Size = UDim2.new(math.clamp(brk, 0, 1), 0, 1, 0)
+
+        local dt = _getSetting("drivetrain", "AWD")
+        local dm = string.upper(tostring(_getSetting("weightTransferMode", "Normal")))
+        self._metaLbl.Text = string.format("%s | %s | STG %d | %dHP | %s", dt, dm, stg, math.floor(hp + 0.5), prof and prof.name or "Default")
+
+        local absCount = self.drive._absActivations or 0
+        if absCount > self._lastAbsCount then
+            self._lastAbsCount = absCount
+            self._lastAbsTime = now
+        end
+        local absLive = (now - self._lastAbsTime) < 0.35
+
+        local flags = {}
+        if _getSetting("physics.tractionControl", false) and spinning then table.insert(flags, "TCS") end
+        if absLive then table.insert(flags, "ABS") end
+        if self.powertrain:isRevLimiting() then table.insert(flags, "REV") end
+        if self.powertrain:isTwostepActive() then table.insert(flags, "2-STEP") end
+        if self.powertrain:getShiftState() == "open" then table.insert(flags, "CLUTCH") end
+        if self.powertrain:getLaunchState() == "holding" then table.insert(flags, "LAUNCH") end
+        if spinning then table.insert(flags, "SLIP") end
+        self._flagsLbl.Text = table.concat(flags, " • ")
+        self._flagsLbl.TextColor3 = spinning and GT3.amber or GT3.green
+
+        self._brakeTempLbl.Text = string.format("BRK %.0fC", bDeg)
+        self._brakeTempLbl.TextColor3 = (bNorm >= 0.75) and GT3.crimson or ((bNorm >= 0.45) and GT3.amber or GT3.muted)
+    end
+
+    if telVisible then
         local fTemp = 40 + (self.chassis:getTireTemp("front") or 0) * 90
         local rTemp = 40 + (self.chassis:getTireTemp("rear") or 0) * 90
         local hpMode = _getSetting("customHorsepower", false) and "Custom" or "Auto"
@@ -783,7 +887,7 @@ function Module:_update()
         self._telLabels.Speed.Text = string.format("Speed:    %.1f MPH", speedMph)
         self._telLabels.Power.Text = string.format("Power:    %d HP (%s)", math.floor(hp + 0.5), hpMode)
         self._telLabels.RPM.Text = string.format("RPM:      %d / %d", math.floor(rpm), maxRpm)
-        self._telLabels.Gear.Text = string.format("Gear:     %s", self._gearLbl.Text)
+        self._telLabels.Gear.Text = string.format("Gear:     %s", gearText)
         self._telLabels.Boost.Text = string.format("Boost:    %.1f / %.0f PSI", psi, maxPsi)
         self._telLabels.Throttle.Text = string.format("Throttle: %.0f%% | Brk: %.0f%%", thr * 100, brk * 100)
         self._telLabels.Slip.Text = string.format("Slip:     %.2f (%s)", self.chassis.slipRatio or 0, spinning and "SPIN" or "GRIP")
@@ -799,7 +903,8 @@ function Module:heartbeat()
 end
 
 function Module:Stop()
-    self:_exitVideoMode()
+    self:_applyBrookhavenUI(false)
+    self:_applySteeringUI(false)
     self:_clearConns()
     if self._gui then
         self._gui:Destroy()
