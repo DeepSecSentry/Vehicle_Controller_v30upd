@@ -1,5 +1,5 @@
 --[[
-    VX_Core v3.2.2
+    VX_Core v3.2.3
     - Removed videoMode; replaced with hideDashboard, hideBrookhavenUI, hideSteeringUI (default false)
     - Preserves all settings, config, racingChaseCamera, customHorsepower, turboStages & migration
 ]]
@@ -78,6 +78,8 @@ function Module:_defaultSettings()
         headlightsEnabled = true,
 
         ghostModeEnabled = false,
+        cinematicTabShowcase = true,
+        cinematicDuration = 4.0,
 
         performanceMode = "auto",
         _effectivePerformance = "normal",
@@ -360,6 +362,8 @@ function Module:_registerCoreSchema()
     reg("hazardEnabled",            { type="boolean",        default=true,  category="Lights",      label="Hazards in Show" })
     reg("headlightsEnabled",        { type="boolean",        default=true,  category="Lights",      label="Headlights in Show" })
     reg("ghostModeEnabled",         { type="boolean",        default=false, category="Controls",    label="Ghost Mode" })
+    reg("cinematicTabShowcase",     { type="boolean",        default=true, category="Controls",    label="Cinematic Tab Showcase" })
+    reg("cinematicDuration",        { type="number_range",   default=4.0, min=2.0, max=8.0, step=0.5, category="Controls", label="Cinematic Duration" })
     reg("performanceMode",          { type="enum",           default="auto", options={"auto","low","normal","high"}, category="Controls", label="Performance Mode" })
 
     local physicsBool = {
