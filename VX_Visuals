@@ -1,445 +1,991 @@
 --[[
-    VX_Core v3.2.3
-    - Removed videoMode; replaced with hideDashboard, hideBrookhavenUI, hideSteeringUI (default false)
-    - Preserves all settings, config, racingChaseCamera, customHorsepower, turboStages & migration
+    VX_Visuals v3.3.0
+    - Full Camera Takeover: Enforces CameraType.Scriptable (blocks Roblox/Brookhaven seat cam overrides),
+      sets Camera.Focus on the car, velocity-smoothed sub-frame interpolation (zero 60Hz jitter),
+      low -6 deg centered 3-axis chase cam, touch/right-click look-around (2s auto-return),
+      15s idle 4-shot showcase, unified FOV / RPM vibration / shift & launch jolts
+    - Remote Blocker: Disables incoming OnClientEvent handlers on CleanLazyLoadModel & LazyLoadModelToClient
+      (and restores them cleanly on Stop())
 ]]
 
 local VX = _G.VX
-if not VX or not VX.Framework then error("VX_Core requires VX_Kernel") end
+if not VX or not VX.Framework then error("VX_Visuals requires VX_Kernel") end
+
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService        = game:GetService("RunService")
+local UserInputService  = game:GetService("UserInputService")
+local Camera            = workspace.CurrentCamera
 
 local Module = VX.Framework.Module.new({
-    Name = "Core",
-    Dependencies = {},
-    Version = "3.2.2",
+    Name = "Visuals",
+    Dependencies = { "Core", "Authority", "Powertrain", "DriveSystem" },
+    Version = "3.3.0",
 })
 
+local STUDS_TO_MPH = 0.626
+local DEFAULT_FOV  = 70
+local BASE_PITCH_RAD = -math.rad(6)
+local RECENTER_DELAY = 2.0
+local IDLE_SHOWCASE_DELAY = 15.0
+local SHOWCASE_SHOT_DURATION = 6.5
+
+local BLOCKED_LAZY_REMOTES = {
+    "CleanLazyLoadModel",
+    "LazyLoadModelToClient",
+}
+
+local SHOWCASE_SHOTS = {
+    { yawStart = 0.65,  yawRate = 0.20, pitch = -math.rad(6),  distMult = 0.88, roll = math.rad(3.0),  fov = 62, focusSide = 0.0, focusFwd = 0.5 },
+    { yawStart = 1.35,  yawRate = 0.14, pitch = -math.rad(3),  distMult = 0.74, roll = math.rad(-2.0), fov = 58, focusSide = 0.4, focusFwd = 1.0 },
+    { yawStart = 2.65,  yawRate = 0.18, pitch = -math.rad(13), distMult = 1.02, roll = math.rad(2.5),  fov = 65, focusSide = 0.0, focusFwd = -0.6 },
+    { yawStart = -1.20, yawRate = 0.16, pitch = -math.rad(20), distMult = 1.18, roll = 0.0,            fov = 68, focusSide = 0.0, focusFwd = 0.0 },
+}
+
+-- ==================== TAB CINEMATIC SHOWCASE ====================
+-- Per-tab cinematic camera definitions. Each entry drives a short, tab-themed
+-- orbit of the stationary car. Fields mirror SHOWCASE_SHOTS for reuse of the
+-- same camera math (yaw/pitch/dist/roll/fov/focus).
+local TAB_CINEMATIC = {
+    Dynamics = {
+        yawStart = 0.55,  yawRate = 0.42, pitch = -math.rad(5),  distMult = 0.82,
+        roll = math.rad(4.0),  fov = 60, focusSide = 0.0, focusFwd = 0.6,
+        label = "Cornering Poise",
+    },
+    Physics = {
+        yawStart = 2.10,  yawRate = 0.30, pitch = -math.rad(22), distMult = 1.05,
+        roll = 0.0,            fov = 66, focusSide = 0.0, focusFwd = 0.0,
+        label = "Chassis Teardown",
+    },
+    Audio = {
+        yawStart = 3.05,  yawRate = 0.26, pitch = -math.rad(9),  distMult = 0.70,
+        roll = math.rad(-2.5), fov = 58, focusSide = 0.0, focusFwd = -0.8,
+        label = "Engine Bay",
+    },
+    Engine = {
+        yawStart = 3.35,  yawRate = 0.34, pitch = -math.rad(4),  distMult = 0.80,
+        roll = math.rad(2.0),  fov = 56, focusSide = 0.0, focusFwd = -0.7,
+        label = "Power Shot",
+    },
+    Controls = {
+        yawStart = 0.15,  yawRate = 0.20, pitch = -math.rad(2),  distMult = 0.62,
+        roll = 0.0,            fov = 64, focusSide = 0.3, focusFwd = 1.2,
+        label = "Driver's View",
+    },
+    Lights = {
+        yawStart = 0.0,   yawRate = 0.24, pitch = -math.rad(7),  distMult = 0.95,
+        roll = 0.0,            fov = 52, focusSide = 0.0, focusFwd = 0.9,
+        label = "Light Reveal",
+    },
+}
+
+-- Cinematic timing / gating constants
+local CINE_MIN_SPEED_MPH   = 1.0    -- below this = stationary
+local CINE_STATIONARY_HOLD = 0.5    -- seconds stationary before a cinematic may fire
+local CINE_RETRIGGER_GUARD = 0.3    -- ignore rapid re-clicks within this window
+local CINE_INPUT_EPSILON   = 0.05   -- smoothed throttle magnitude treated as "no input"
+
+local function _wrapAngle(a)
+    return ((a + math.pi) % (2 * math.pi)) - math.pi
+end
+
+local function _lerpAngle(a, b, t)
+    local diff = _wrapAngle(b - a)
+    return a + diff * t
+end
+
 function Module:Construct()
-    self._moduleVersion = "20.4.0"
-    self.settings = self:_defaultSettings()
-    self.config   = self:_defaultConfig()
-    self:_migrateLegacy()
-end
+    self.lastCameraUpdate = 0
+    self.currentFOV = DEFAULT_FOV
+    self.vibPhase = 0
+    self.joltOffset = Vector3.new()
+    self.joltVelocity = Vector3.new()
+    self.tiltC0 = nil
+    self.lastFlameTime = 0
+    self.lastRemotePulseTime = 0
+    self._flameSeq = 0
+    self._renderBound = false
+    self._conns = {}
 
-function Module:_defaultSettings()
-    return {
-        _version = "20.4.0",
-        _schemaVersion = 7,
+    -- Camera takeover state
+    self._chaseActive = false
+    self._camTypeConn = nil
+    self._chaseRot = nil
+    self._chasePos = nil
+    self._smoothLook = nil
+    self._smoothUp = nil
+    self._smoothSpeedPull = 0
+    self._orbitYaw = 0
+    self._orbitPitch = 0
+    self._isOrbiting = false
+    self._orbitTouch = nil
+    self._orbitReleaseTime = 0
 
-        masterVolume = 1.0,
-        topSpeed = 100,
-        customHorsepower = false,
-        horsepower = 500,
-        brakingPower = 0.75,
-        brakeSpeed = 5.0,
+    -- Idle Showcase state
+    self._idleTimer = 0
+    self._showcaseActive = false
+    self._scShotIndex = 1
+    self._scShotTimer = 0
+    self._scOrbitOffset = 0
+    self._scYaw = 0
+    self._scPitch = BASE_PITCH_RAD
+    self._scDistMult = 1.0
+    self._scRoll = 0
+    self._scFov = DEFAULT_FOV
+    self._scFocusSide = 0
+    self._scFocusFwd = 0
 
-        frontGrip = 1.0,
-        rearGrip = 0.9,
-        drivetrain = "AWD",
+    -- Tab Cinematic Showcase state
+    self._cineActive = false
+    self._cineTab = nil
+    self._cineTime = 0
+    self._cineDuration = 4.0
+    self._cineCfg = nil
+    self._cineYaw = 0
+    self._cineFocusSide = 0
+    self._cineFocusFwd = 0
+    self._cineGateReason = "idle"
+    self._cineLastTrigger = 0
+    self._stationarySince = nil
 
-        steeringSensitivity = 1.0,
-        highSpeedSteerReduction = false,
-        reductionFactor = 0.5,
+    -- Lazy-load remote blocker state
+    self._lazyBlockActive = false
+    self._disabledLazyConns = {}
+    self._lazyThread = nil
+    self._blockedRemoteCount = 0
 
-        engineProfile = 1,
-        turboStage = 1,
-        turboCustomMultiplier = 1.0,
-        pitchOffset = 0,
-        engineBoost = 1.0,
-        realisticTurboEnabled = false,
-
-        turboSpoolEnabled = true,
-        turboFlutterEnabled = true,
-        turboBlowoffEnabled = true,
-        backfireEnabled = true,
-
-        fovDynamicsEnabled = true,
-        racingChaseCamera = true,
-        chaseCameraDistance = 15,
-        chaseCameraRoll = 0.7,
-        physicsTiltLevel = "Off",
-
-        throttleUltra = false,
-        hideDashboard = false,
-        hideBrookhavenUI = false,
-        hideSteeringUI = false,
-
-        launchControlEnabled = false,
-        realisticShifting = false,
-        shiftDelay = false,
-        shiftingJolt = false,
-        vehicleShaking = false,
-
-        weightTransferMode = "Normal",
-        weightTransferIntensity = 0.30,
-
-        lightPattern = "Off",
-        lightSpeed = 1,
-        hazardEnabled = true,
-        headlightsEnabled = true,
-
-        ghostModeEnabled = false,
-        cinematicTabShowcase = true,
-        cinematicDuration = 4.0,
-
-        performanceMode = "auto",
-        _effectivePerformance = "normal",
-
-        physics = {
-            torqueCurve = true,
-            engineBraking = true,
-            engineBrakingStrength = 0.10,
-            engineLoad = true,
-            engineLoadSensitivity = 0.20,
-            aeroDrag = true,
-            aeroDownforce = true,
-            downforceCoefficient = 0.30,
-            weightTransfer = true,
-            clutchSimulation = false,
-            clutchDuration = 0.25,
-            coldStart = false,
-            coldStartDuration = 30,
-            idleHunting = false,
-            engineBog = false,
-            fuelCutLimiter = true,
-            tractionControl = false,
-            tractionControlSensitivity = 0.25,
-            launchWindow = false,
-            telemetryHud = false,
-            virtualClutch = false,
-            antiLagEnabled = false,
-            absEnabled = false,
-            brakeFadeEnabled = false,
-            tireTempEnabled = false,
-            turnSpeed = 8,
-            maxSteerAngle = 35,
-            steeringDecay = false,
-        },
-    }
-end
-
-function Module:_defaultConfig()
-    return {
-        rpmRiseRates = {0.15, 0.12, 0.09, 0.06, 0.04, 0.025, 0.015},
-        rpmFallRate = 0.08,
-        upshiftRpmDrop = 0.25,
-        downshiftSlip = 0.08,
-        shiftCooldown = 0.10,
-        lowRpmDownshift = 2800,
-        stallThreshold = 1050,
-        overRevBuffer = 400,
-        shiftFlickerCooldown = 1.0,
-
-        torqueCurvePeak = 1.30,
-        torqueCurveFloor = 0.70,
-        engineBrakeMinRpm = 1500,
-        engineBrakeMaxCoef = 0.30,
-
-        wtFrontLoss = 0.50,
-        wtRearGain = 0.40,
-        wtLateralCoef = 0.30,
-        wtVerticalCoef = 0.15,
-
-        downforceRefSpeed = 200,
-        downforceRearFactor = 0.80,
-        downforceClampMin = 0.7,
-        downforceClampMax = 2.0,
-
-        attrWriteThreshold = 0.01,
-        physicsWriteInterval = 0.10,
-
-        soundFastRate = 40,
-        soundSlowRate = 15,
-        downshiftPitchBoost = 15,
-        downshiftBoostDuration = 0.30,
-
-        fuelCutOnTime = 0.08,
-        fuelCutOffTime = 0.08,
-
-        coldStartIdleBonus = 500,
-        coldStartRedlineDrop = 2000,
-
-        idleHuntAmplitude = 20,
-        idleHuntFrequency = 3,
-
-        bogMagnitude = 200,
-        bogDuration = 0.12,
-        bogRpmThreshold = 2500,
-
-        slipRecovery = 0.6,
-        dragSoftCeiling = 0.85,
-
-        launch = {
-            rpmTarget = 6500,
-            rpmBuildRate = 8.0,
-            minSpeed = 5,
-            maxTime = 3.0,
-            releaseDuration = 0.4,
-            joltMagnitude = 0.12,
-            joltDecay = 10.0,
-            burstMin = 15,
-            burstMax = 25,
-            burstDuration = 0.4,
-            windowPerfectMin = 0.90,
-            windowPerfectMax = 1.05,
-            windowGoodMin = 0.70,
-            windowGoodMax = 1.15,
-            perfectBonusMult = 1.20,
-            goodBonusMult = 1.10,
-            perfectBonusDuration = 0.5,
-            goodBonusDuration = 0.3,
-        },
-
-        twostep = {
-            bounceFreqHz = 30,
-            bounceAmplitude = 1500,
-            backfireInterval = 0.08,
-            minSpeed = 5,
-        },
-
-        turboStages = {
-            [1] = { seatValue = "21", targetBoostPSI = 21, spoolRate = 1.80, spoolRpmOffset = -600, hpBonus = 0.12, blowoffThreshold = 6.3 },
-            [2] = { seatValue = "42", targetBoostPSI = 42, spoolRate = 1.25, spoolRpmOffset = 0,    hpBonus = 0.25, blowoffThreshold = 12.6 },
-            [3] = { seatValue = "78", targetBoostPSI = 78, spoolRate = 0.85, spoolRpmOffset = 600,  hpBonus = 0.45, blowoffThreshold = 23.4 },
-        },
-
-        tiltLevels = {
-            Off = { cogRise = 0.00, maxZ = 0.00, maxX = 0.00 },
-            Low = { cogRise = 0.10, maxZ = 0.15, maxX = 0.10 },
-            Medium = { cogRise = 0.25, maxZ = 0.30, maxX = 0.20 },
-            High = { cogRise = 0.40, maxZ = 0.45, maxX = 0.30 },
-            Extreme = { cogRise = 0.60, maxZ = 0.60, maxX = 0.40 },
-        },
-
-        cameraFx = {
-            fovIdle = 70,
-            fovMax = 95,
-            fovSpeedThreshold = 150,
-            fovSmoothness = 8,
-            vibRpmMin = 1000,
-            vibRpmMax = 8500,
-            vibMaxOffset = 0.06,
-            vibFreqMultiplier = 0.15,
-            shiftUp = { pitch = -0.04, yaw = 0.00, roll = 0.010, mag = 0.06, dur = 0.12, decay = 8.0 },
-            shiftDown = { pitch = 0.05, yaw = 0.00, roll = -0.015, mag = 0.09, dur = 0.18, decay = 6.0 },
-            shiftEmergency = { pitch = 0.08, yaw = 0.02, roll = -0.025, mag = 0.12, dur = 0.25, decay = 4.0 },
-        },
-    }
-end
-
-function Module:_migrateLegacy()
-    local existing = _G.VX and _G.VX.settings
-    if type(existing) == "table" then
-        self:_deepMerge(self.settings, existing)
-        self.settings.brakeBiasEnabled = nil
-        self.settings.brakeBias = nil
-        self.settings.brakeBiasIntensity = nil
-        self.settings.driftStrength = nil
-        self.settings.videoMode = nil
-        print("[VX] Preserved existing settings, dropped deprecated keys")
-        return
-    end
-    local old = _G.DeepSec90 and _G.DeepSec90.userSettings
-    if not old then return end
-    for k, v in pairs(old) do
-        if k ~= "brakeBiasEnabled" and k ~= "brakeBias"
-           and k ~= "brakeBiasIntensity" and k ~= "driftStrength"
-           and k ~= "videoMode" and self.settings[k] ~= nil then
-            self.settings[k] = v
-        end
-    end
-    if type(old.physics) == "table" then
-        for k, v in pairs(old.physics) do
-            if self.settings.physics[k] ~= nil then
-                self.settings.physics[k] = v
-            end
-        end
-    end
-    print("[VX] Migrated legacy DeepSec90 settings")
-end
-
-function Module:_deepMerge(target, source)
-    for k, v in pairs(source) do
-        if type(v) == "table" and type(target[k]) == "table" then
-            self:_deepMerge(target[k], v)
-        elseif target[k] ~= nil then
-            target[k] = v
-        end
-    end
+    self._rayParams = RaycastParams.new()
+    self._rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    self._rayParams.IgnoreWater = true
 end
 
 function Module:Init(deps)
-    _G.VX.settings = self.settings
-    _G.VX.config   = self.config
-
-    _G.VX.getSetting = function(path)
-        local parts = {}
-        for p in path:gmatch("[^%.]+") do table.insert(parts, p) end
-        local cur = self.settings
-        for _, p in ipairs(parts) do
-            if type(cur) ~= "table" then return nil end
-            cur = cur[p]
-        end
-        return cur
-    end
-
-    _G.VX.setSetting = function(path, value)
-        local parts = {}
-        for p in path:gmatch("[^%.]+") do table.insert(parts, p) end
-        if #parts == 0 then return end
-        local cur = self.settings
-        for i = 1, #parts - 1 do
-            if type(cur[parts[i]]) ~= "table" then return end
-            cur = cur[parts[i]]
-        end
-        local old = cur[parts[#parts]]
-        cur[parts[#parts]] = value
-        _G.VX.bus:emit("settings.changed", { path = path, old = old, new = value })
-    end
-
-    _G.VX.resetSetting = function(path)
-        local defaults = self:_defaultSettings()
-        local parts = {}
-        for p in path:gmatch("[^%.]+") do table.insert(parts, p) end
-        local cur = defaults
-        for _, p in ipairs(parts) do
-            if type(cur) ~= "table" then return false end
-            cur = cur[p]
-        end
-        if cur == nil then return false end
-        _G.VX.setSetting(path, cur)
-        return true
-    end
-
-    self:_registerCoreSchema()
+    self.core       = deps.Core
+    self.authority  = deps.Authority
+    self.powertrain = deps.Powertrain
+    self.drive      = deps.DriveSystem
 end
 
-function Module:_registerCoreSchema()
-    local R = _G.VX.registry
-    local function reg(key, schema)
-        schema.owner = "Core"
-        pcall(function() R:set("settings", key, schema, "Core") end)
-    end
-
-    reg("masterVolume",             { type="number_range",   default=1.0, min=0, max=1, step=0.05, category="Audio",     label="Master Volume" })
-    reg("topSpeed",                 { type="number_stepped", default=100, min=10, max=500, step=10,   category="Controls",  label="Top Speed" })
-    reg("customHorsepower",         { type="boolean",        default=false, category="Engine",       label="Custom Horsepower" })
-    reg("horsepower",               { type="number_range",   default=500, min=100, max=2500, step=25, category="Engine",    label="Horsepower (HP)", requires={"customHorsepower"} })
-    reg("brakingPower",             { type="number_range",   default=0.75, min=0.2, max=1.5, step=0.05, category="Dynamics", label="Braking Power" })
-    reg("brakeSpeed",               { type="number_range",   default=5.0, min=0.5, max=10.0, step=0.5, category="Dynamics", label="Brake Speed" })
-    reg("frontGrip",                { type="number_range",   default=1.0, min=0.1, max=2.5, step=0.05, category="Dynamics", label="Front Grip" })
-    reg("rearGrip",                 { type="number_range",   default=0.9, min=0.1, max=2.5, step=0.05, category="Dynamics", label="Rear Grip" })
-    reg("steeringSensitivity",      { type="number_range",   default=1.0, min=0.5, max=2.0, step=0.1, category="Controls",  label="Steering Sensitivity" })
-    reg("highSpeedSteerReduction",  { type="boolean",        default=false, category="Controls",    label="High-Speed Steering Reduction" })
-    reg("reductionFactor",          { type="number_range",   default=0.5, min=0.1, max=1.0, step=0.1, category="Controls",  label="Reduction Factor", requires={"highSpeedSteerReduction"} })
-    reg("engineProfile",            { type="number_stepped", default=1, min=1, max=10, step=1,        category="Engine",    label="Engine Profile" })
-    reg("turboStage",               { type="number_stepped", default=1, min=1, max=3, step=1,         category="Dynamics",  label="Turbo Stage" })
-    reg("turboCustomMultiplier",    { type="number_range",   default=1.0, min=0.5, max=2.0, step=0.1, category="Dynamics", label="Turbo Multiplier" })
-    reg("pitchOffset",              { type="number_range",   default=0, min=-0.3, max=0.3, step=0.05, category="Audio",     label="Pitch Offset" })
-    reg("engineBoost",              { type="number_range",   default=1.0, min=0.5, max=2.0, step=0.1, category="Audio",     label="Engine Boost" })
-    reg("realisticTurboEnabled",    { type="boolean",        default=false, category="Controls",    label="Realistic Turbo" })
-    reg("turboSpoolEnabled",        { type="boolean",        default=true,  category="Engine",      label="Turbo Spool Sound" })
-    reg("turboFlutterEnabled",      { type="boolean",        default=true,  category="Engine",      label="Turbo Flutter Sound" })
-    reg("turboBlowoffEnabled",      { type="boolean",        default=true,  category="Engine",      label="Turbo Blow-Off Sound" })
-    reg("backfireEnabled",          { type="boolean",        default=true,  category="Engine",      label="Backfire Enabled" })
-    reg("fovDynamicsEnabled",       { type="boolean",        default=true,  category="Controls",    label="FOV Dynamics" })
-    reg("racingChaseCamera",        { type="boolean",        default=true,  category="Controls",    label="Racing Chase Camera" })
-    reg("chaseCameraDistance",      { type="number_range",   default=15, min=8, max=26, step=1,      category="Controls",    label="Chase Cam Distance", requires={"racingChaseCamera"} })
-    reg("chaseCameraRoll",          { type="number_range",   default=0.7, min=0.0, max=1.0, step=0.1, category="Controls",   label="Chase Cam 3-Axis Roll", requires={"racingChaseCamera"} })
-    reg("physicsTiltLevel",         { type="enum",           default="Off", options={"Off","Low","Medium","High","Extreme"}, category="Physics", label="Body Tilt Level" })
-    reg("throttleUltra",            { type="boolean",        default=false, category="Dynamics",    label="Throttle Ultra" })
-    reg("hideDashboard",            { type="boolean",        default=false, category="Controls",    label="Hide Dashboard" })
-    reg("hideBrookhavenUI",         { type="boolean",        default=false, category="Controls",    label="Hide Brookhaven UI" })
-    reg("hideSteeringUI",           { type="boolean",        default=false, category="Controls",    label="Hide Steering & Pedals" })
-    reg("launchControlEnabled",     { type="boolean",        default=false, category="Controls",    label="Launch Control" })
-    reg("realisticShifting",        { type="boolean",        default=false, category="Controls",    label="Realistic Shifting" })
-    reg("shiftDelay",               { type="boolean",        default=false, category="Controls",    label="Shift Delay" })
-    reg("shiftingJolt",             { type="boolean",        default=false, category="Controls",    label="Shifting Jolt" })
-    reg("vehicleShaking",           { type="boolean",        default=false, category="Controls",    label="Vehicle Shaking" })
-    reg("weightTransferMode",       { type="enum",           default="Normal", options={"Off","Normal","Drift"}, category="Dynamics", label="Weight Transfer Mode" })
-    reg("weightTransferIntensity",  { type="number_range",   default=0.30, min=0.05, max=0.6, step=0.05, category="Dynamics", label="WT Intensity" })
-    reg("lightPattern",             { type="enum",           default="Off", options={"Off","Strobe","Double Strobe","Triple Strobe","Pulse","Slow Pulse","Heartbeat","Police","Fast Police","Random"}, category="Lights", label="Light Pattern" })
-    reg("lightSpeed",               { type="number_stepped", default=1, min=1, max=10, step=1,        category="Lights",    label="Light Speed" })
-    reg("hazardEnabled",            { type="boolean",        default=true,  category="Lights",      label="Hazards in Show" })
-    reg("headlightsEnabled",        { type="boolean",        default=true,  category="Lights",      label="Headlights in Show" })
-    reg("ghostModeEnabled",         { type="boolean",        default=false, category="Controls",    label="Ghost Mode" })
-    reg("cinematicTabShowcase",     { type="boolean",        default=true, category="Controls",    label="Cinematic Tab Showcase" })
-    reg("cinematicDuration",        { type="number_range",   default=4.0, min=2.0, max=8.0, step=0.5, category="Controls", label="Cinematic Duration" })
-    reg("performanceMode",          { type="enum",           default="auto", options={"auto","low","normal","high"}, category="Controls", label="Performance Mode" })
-
-    local physicsBool = {
-        "torqueCurve","engineBraking","engineLoad","aeroDrag","aeroDownforce",
-        "weightTransfer","clutchSimulation","coldStart","idleHunting","engineBog",
-        "fuelCutLimiter","tractionControl","launchWindow","telemetryHud","virtualClutch",
-        "antiLagEnabled","absEnabled","brakeFadeEnabled","tireTempEnabled","steeringDecay",
-    }
-    for _, k in ipairs(physicsBool) do
-        reg("physics." .. k, { type="boolean", default=self.settings.physics[k], category="Physics", label=k })
-    end
-
-    local physicsNum = {
-        {"engineBrakingStrength",       0.05, 0.30, 0.01},
-        {"engineLoadSensitivity",       0.00, 1.00, 0.05},
-        {"downforceCoefficient",        0.05, 1.00, 0.05},
-        {"clutchDuration",              0.10, 0.50, 0.05},
-        {"coldStartDuration",           0.00, 120,  5},
-        {"tractionControlSensitivity",  0.10, 0.60, 0.05},
-        {"turnSpeed",                   4,    20,   1},
-        {"maxSteerAngle",               20,   50,   5},
-    }
-    for _, cfg in ipairs(physicsNum) do
-        reg("physics." .. cfg[1], {
-            type="number_range",
-            default=self.settings.physics[cfg[1]],
-            min=cfg[2], max=cfg[3], step=cfg[4],
-            category="Physics", label=cfg[1],
-        })
-    end
+function Module:_trackConn(conn)
+    if conn then table.insert(self._conns, conn) end
 end
 
 function Module:Start()
-    _G.VX.clamp      = function(v, mn, mx) return math.max(mn, math.min(mx, v)) end
-    _G.VX.lerp       = function(a, b, t) return a + (b - a) * t end
-    _G.VX.smoothstep = function(t) return t * t * (3 - 2 * t) end
+    _G.VX.Visuals = self
+    self:_registerDiagnostics()
+    self:_startLazyLoadBlocker()
 
-    _G.VX.logBuffer = {}
-    _G.VX.log = function(msg, level)
-        level = level or "info"
-        if level == "error" or level == "warn" then warn("[VX] " .. msg)
-        else print("[VX] " .. msg) end
-        table.insert(_G.VX.logBuffer, { msg = msg, level = level, t = tick() })
-        while #_G.VX.logBuffer > 200 do table.remove(_G.VX.logBuffer, 1) end
+    self:_trackConn(_G.VX.bus:on("vehicle.stateChanged", function(evt)
+        if evt.to == "Ready" or evt.to == "Idle" then
+            self:_bindCamera()
+        elseif evt.to == "Exiting" or evt.to == "Disabled" then
+            self:_unbindCamera()
+        end
+    end))
+
+    self:_trackConn(_G.VX.bus:on("vehicle.shift", function(evt)
+        self:_onShift(evt)
+    end))
+
+    self:_trackConn(_G.VX.bus:on("vehicle.launchRelease", function(evt)
+        if evt.quality == "perfect" or evt.quality == "good" then
+            local cfg = self.core.config.launch
+            self.joltVelocity = self.joltVelocity + Vector3.new(0, 0, cfg.joltMagnitude * 30)
+            self:fireExhaustFlame()
+        end
+    end))
+
+    self:_trackConn(_G.VX.bus:on("vehicle.backfire", function()
+        self:fireExhaustFlame()
+    end))
+
+    self:_trackConn(_G.VX.bus:on("vehicle.twostepStart", function()
+        self:fireExhaustFlame()
+    end))
+
+    self:_trackConn(_G.VX.bus:on("settings.changed", function(evt)
+        if evt and evt.path == "racingChaseCamera" and evt.new == false then
+            self:_restoreDefaultCamera()
+        end
+    end))
+
+    -- Tab Cinematic Showcase triggers (from VX_Panel)
+    self:_trackConn(_G.VX.bus:on("panel.tabChanged", function(evt)
+        if evt and evt.panelOpen then
+            self:_requestTabCinematic(evt.tab)
+        end
+    end))
+
+    self:_trackConn(_G.VX.bus:on("panel.closed", function()
+        self:_abortTabCinematic("panel closed")
+    end))
+
+    self:_trackConn(UserInputService.InputBegan:Connect(function(input, gp)
+        if gp or not self._chaseActive then return end
+        if input.UserInputType == Enum.UserInputType.Touch and not self._orbitTouch then
+            self._orbitTouch = input
+            self._isOrbiting = true
+            self._idleTimer = 0
+            if self._showcaseActive then self:_exitShowcase() end
+        elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
+            self._isOrbiting = true
+            self._idleTimer = 0
+            if self._showcaseActive then self:_exitShowcase() end
+        end
+    end))
+
+    self:_trackConn(UserInputService.InputChanged:Connect(function(input)
+        if not self._chaseActive then return end
+        if input == self._orbitTouch and input.UserInputType == Enum.UserInputType.Touch then
+            self._orbitYaw = math.clamp(self._orbitYaw - input.Delta.X * 0.007, -math.pi, math.pi)
+            self._orbitPitch = math.clamp(self._orbitPitch - input.Delta.Y * 0.005, -0.55, 0.35)
+            self._isOrbiting = true
+            self._idleTimer = 0
+        elseif input.UserInputType == Enum.UserInputType.MouseMovement and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+            self._orbitYaw = math.clamp(self._orbitYaw - input.Delta.X * 0.006, -math.pi, math.pi)
+            self._orbitPitch = math.clamp(self._orbitPitch - input.Delta.Y * 0.0045, -0.55, 0.35)
+            self._isOrbiting = true
+            self._idleTimer = 0
+        end
+    end))
+
+    self:_trackConn(UserInputService.InputEnded:Connect(function(input)
+        if input == self._orbitTouch then
+            self._orbitTouch = nil
+            self._isOrbiting = false
+            self._orbitReleaseTime = os.clock()
+        elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
+            if not self._orbitTouch then
+                self._isOrbiting = false
+                self._orbitReleaseTime = os.clock()
+            end
+        end
+    end))
+
+    local auth = self.authority
+    if auth and auth:getHandle() then
+        self:_bindCamera()
     end
-
-    local uis = game:GetService("UserInputService")
-    if self.settings.performanceMode == "auto" then
-        self.settings._effectivePerformance = (uis.TouchEnabled and not uis.KeyboardEnabled) and "low" or "normal"
-    else
-        self.settings._effectivePerformance = self.settings.performanceMode
-    end
-    print("[VX] Performance: " .. self.settings._effectivePerformance)
-
-    local events = {
-        "vehicle.entered","vehicle.exited","vehicle.stateChanged",
-        "vehicle.shift","vehicle.backfire","vehicle.launchStart","vehicle.launchRelease",
-        "vehicle.twostepStart","vehicle.twostepEnd",
-        "engine.revLimit","engine.coldStartEnd",
-        "input.throttle","input.brake","input.steer","input.clutch",
-        "settings.changed",
-        "authority.lost","authority.verified",
-        "turbo.blowoff","turbo.flutter","turbo.spool",
-    }
-    for _, name in ipairs(events) do _G.VX.bus:on(name, function() end) end
-    print("[VX] " .. #events .. " event names registered")
 end
 
 function Module:Stop()
-    _G.VX.clamp      = nil
-    _G.VX.lerp       = nil
-    _G.VX.smoothstep = nil
-    _G.VX.log        = nil
-    _G.VX.logBuffer  = nil
+    self:_abortTabCinematic("stop")
+    self._cineSmoothPos = nil
+    self._cineSmoothLook = nil
+    self:_unbindCamera()
+    self:_stopLazyLoadBlocker()
+    for _, c in ipairs(self._conns) do
+        if typeof(c) == "RBXScriptConnection" then
+            c:Disconnect()
+        elseif type(c) == "table" and c.Disconnect then
+            c:Disconnect()
+        end
+    end
+    self._conns = {}
+    if _G.VX.Visuals == self then _G.VX.Visuals = nil end
 end
 
-function Module:heartbeat() return true end
+function Module:heartbeat()
+    return true
+end
+
+function Module:_registerDiagnostics()
+    local D = _G.VX.diagnostics
+    pcall(function()
+        D.register("visuals.fov", {
+            fn = function() return { value = string.format("%.1f", self.currentFOV), unit = "deg", status = "normal" } end,
+            category = "Visuals",
+        }, "Visuals")
+        D.register("visuals.chaseCam", {
+            fn = function()
+                local status = self._showcaseActive and "SHOWCASE" or (self._chaseActive and "ON" or "OFF")
+                return { value = status, unit = "", status = "normal" }
+            end,
+            category = "Visuals",
+        }, "Visuals")
+        D.register("visuals.lazyBlocked", {
+            fn = function() return { value = self._blockedRemoteCount, unit = "conns", status = "normal" } end,
+            category = "Visuals",
+        }, "Visuals")
+        D.register("visuals.cinematic", {
+            fn = function()
+                local status = self._cineActive and ("ACTIVE:" .. tostring(self._cineTab)) or ("idle:" .. tostring(self._cineGateReason))
+                return { value = status, unit = "", status = "normal" }
+            end,
+            category = "Visuals",
+        }, "Visuals")
+    end)
+end
+
+-- ==================== LAZY-LOAD REMOTE BLOCKER ====================
+function Module:_blockLazyLoadRemotes()
+    if type(getconnections) ~= "function" then return end
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    if not remotes then return end
+
+    for _, remoteName in ipairs(BLOCKED_LAZY_REMOTES) do
+        local ev = remotes:FindFirstChild(remoteName)
+        if ev and ev:IsA("RemoteEvent") then
+            pcall(function()
+                for _, conn in ipairs(getconnections(ev.OnClientEvent)) do
+                    if not self._disabledLazyConns[conn] then
+                        self._disabledLazyConns[conn] = true
+                        self._blockedRemoteCount = self._blockedRemoteCount + 1
+                    end
+                    if conn.Disable then
+                        conn:Disable()
+                    end
+                end
+            end)
+        end
+    end
+end
+
+function Module:_startLazyLoadBlocker()
+    self._lazyBlockActive = true
+    self:_blockLazyLoadRemotes()
+
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    if remotes then
+        self:_trackConn(remotes.ChildAdded:Connect(function(child)
+            if self._lazyBlockActive and (child.Name == "CleanLazyLoadModel" or child.Name == "LazyLoadModelToClient") then
+                task.defer(function() self:_blockLazyLoadRemotes() end)
+            end
+        end))
+    end
+
+    self._lazyThread = task.spawn(function()
+        while self._lazyBlockActive do
+            task.wait(3.0)
+            if not self._lazyBlockActive then break end
+            self:_blockLazyLoadRemotes()
+        end
+    end)
+end
+
+function Module:_stopLazyLoadBlocker()
+    self._lazyBlockActive = false
+    if self._lazyThread then
+        pcall(function() task.cancel(self._lazyThread) end)
+        self._lazyThread = nil
+    end
+    for conn in pairs(self._disabledLazyConns) do
+        if conn and conn.Enable then
+            pcall(function() conn:Enable() end)
+        end
+    end
+    self._disabledLazyConns = {}
+    self._blockedRemoteCount = 0
+end
+
+-- ==================== CAMERA BIND & RESTORE ====================
+function Module:_lockCameraType()
+    if not Camera then Camera = workspace.CurrentCamera end
+    if not Camera then return end
+    if Camera.CameraType ~= Enum.CameraType.Scriptable then
+        Camera.CameraType = Enum.CameraType.Scriptable
+    end
+    if not self._camTypeConn then
+        self._camTypeConn = Camera:GetPropertyChangedSignal("CameraType"):Connect(function()
+            if self._chaseActive and Camera and Camera.CameraType ~= Enum.CameraType.Scriptable then
+                Camera.CameraType = Enum.CameraType.Scriptable
+            end
+        end)
+    end
+end
+
+function Module:_restoreDefaultCamera()
+    local wasActive = self._chaseActive
+    self._chaseActive = false
+    self._showcaseActive = false
+    self._idleTimer = 0
+    self._chaseRot = nil
+    self._chasePos = nil
+    self._smoothLook = nil
+    self._smoothUp = nil
+    self._smoothSpeedPull = 0
+    self._orbitYaw = 0
+    self._orbitPitch = 0
+    self._isOrbiting = false
+    self._orbitTouch = nil
+
+    if self._camTypeConn then
+        self._camTypeConn:Disconnect()
+        self._camTypeConn = nil
+    end
+
+    if not wasActive then return end
+    if not Camera then Camera = workspace.CurrentCamera end
+    if Camera then
+        Camera.CameraType = Enum.CameraType.Custom
+        local player = Players.LocalPlayer
+        local char = player and player.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            Camera.CameraSubject = hum
+        end
+    end
+end
+
+function Module:_bindCamera()
+    if self._renderBound then return end
+    self._renderBound = true
+    self.currentFOV = Camera and Camera.FieldOfView or DEFAULT_FOV
+    self.lastCameraUpdate = os.clock()
+    self._chaseRot = nil
+    self._chasePos = nil
+    self._smoothLook = nil
+    self._smoothUp = nil
+    self._smoothSpeedPull = 0
+    self._orbitYaw = 0
+    self._orbitPitch = 0
+    self._isOrbiting = false
+    self._orbitTouch = nil
+    self._idleTimer = 0
+    self._showcaseActive = false
+
+    RunService:BindToRenderStep("VX_Camera", Enum.RenderPriority.Camera.Value + 10, function(dt)
+        pcall(function() self:_updateCamera(dt) end)
+    end)
+    print("[VX] Visuals camera bound")
+end
+
+function Module:_unbindCamera()
+    if self._cineActive then self:_abortTabCinematic("unbind") end
+    if not self._renderBound then return end
+    self._renderBound = false
+    pcall(function() RunService:UnbindFromRenderStep("VX_Camera") end)
+
+    self:_restoreDefaultCamera()
+
+    if Camera then Camera.FieldOfView = DEFAULT_FOV end
+    self.joltOffset = Vector3.new()
+    self.joltVelocity = Vector3.new()
+
+    local handle = self.authority:getHandle()
+    if handle and handle.tiltWeld and handle.neutralC0 then
+        pcall(function() handle.tiltWeld.C0 = handle.neutralC0 end)
+    end
+    print("[VX] Visuals camera unbound")
+end
+
+-- ==================== IDLE SHOWCASE TRANSITIONS ====================
+function Module:_enterShowcase()
+    self._showcaseActive = true
+    self._scShotIndex = 1
+    self._scShotTimer = 0
+    self._scOrbitOffset = 0
+    self._scYaw = self._orbitYaw
+    self._scPitch = BASE_PITCH_RAD + self._orbitPitch
+    self._scDistMult = 1.0
+    self._scRoll = 0
+    self._scFov = self.currentFOV or DEFAULT_FOV
+    self._scFocusSide = 0
+    self._scFocusFwd = 0
+end
+
+function Module:_exitShowcase()
+    if not self._showcaseActive then return end
+    self._showcaseActive = false
+    self._idleTimer = 0
+    self._orbitYaw = _wrapAngle(self._scYaw)
+    self._orbitPitch = math.clamp(self._scPitch - BASE_PITCH_RAD, -0.55, 0.35)
+    self._orbitReleaseTime = os.clock() - RECENTER_DELAY
+    self.currentFOV = self._scFov
+end
+
+-- ==================== FULL-TAKEOVER 3-AXIS RACING CHASE + SHOWCASE CAMERA ====================
+function Module:_updateChaseCamera(dt, handle, carPart, speed)
+    if not Camera then return end
+    self._chaseActive = true
+    self:_lockCameraType()
+
+    local carCF = carPart.CFrame
+    local carLook = carCF.LookVector
+    local carUp = carCF.UpVector
+    local vel = carPart.AssemblyLinearVelocity
+    local velMag = vel.Magnitude
+
+    -- Sub-frame velocity prediction smooths 60Hz physics steps across 60-144Hz render frames
+    local predictedPos = carCF.Position + vel * math.min(dt * 0.5, 0.012)
+
+    local desiredLook = carLook
+    if velMag > 8 then
+        local velDir = vel / velMag
+        if carLook:Dot(velDir) > 0.25 then
+            local velBlend = math.clamp((speed - 5) / 35, 0, 0.55)
+            desiredLook = carLook:Lerp(velDir, velBlend).Unit
+        end
+    end
+
+    local rollWeight = math.clamp(self.core.settings.chaseCameraRoll or 0.7, 0, 1)
+    local worldUp = Vector3.new(0, 1, 0)
+    local desiredUp
+    if carUp:Dot(worldUp) < 0.15 then
+        desiredUp = carUp
+    else
+        desiredUp = worldUp:Lerp(carUp, rollWeight).Unit
+    end
+    if math.abs(desiredLook:Dot(desiredUp)) > 0.98 then
+        desiredUp = carUp
+    end
+
+    if not self._chaseRot or not self._chasePos then
+        self._smoothLook = desiredLook
+        self._smoothUp = desiredUp
+        self._chaseRot = CFrame.lookAt(Vector3.zero, desiredLook, desiredUp)
+        self._chasePos = predictedPos
+    else
+        local vecAlpha = 1 - math.exp(-5.5 * dt)
+        local upAlpha  = 1 - math.exp(-6.5 * dt)
+        local rotAlpha = 1 - math.exp(-7.0 * dt)
+        local posAlpha = 1 - math.exp(-13.5 * dt)
+
+        self._smoothLook = self._smoothLook:Lerp(desiredLook, vecAlpha).Unit
+        self._smoothUp = self._smoothUp:Lerp(desiredUp, upAlpha).Unit
+        if math.abs(self._smoothLook:Dot(self._smoothUp)) > 0.98 then
+            self._smoothUp = carUp
+        end
+
+        local targetRot = CFrame.lookAt(Vector3.zero, self._smoothLook, self._smoothUp)
+        self._chaseRot = self._chaseRot:Lerp(targetRot, rotAlpha)
+        self._chasePos = self._chasePos:Lerp(predictedPos, posAlpha)
+    end
+
+    local input = _G.VX.Modules and _G.VX.Modules.Input
+    local rawThr = input and input:getRawThrottle() or 0
+    local rawStr = input and input:getRawSteer() or 0
+    local launchState = self.powertrain and self.powertrain:getLaunchState() or "idle"
+    local twostep = self.powertrain and self.powertrain:isTwostepActive() or false
+    local isStationary = (speed < 2.0) and (math.abs(rawThr) < 0.05) and (math.abs(rawStr) < 0.05)
+        and (launchState == "idle") and (not twostep) and (not self._isOrbiting)
+
+    if isStationary then
+        self._idleTimer = self._idleTimer + dt
+        if self._idleTimer >= IDLE_SHOWCASE_DELAY and not self._showcaseActive then
+            self:_enterShowcase()
+        end
+    else
+        self._idleTimer = 0
+        if self._showcaseActive then
+            self:_exitShowcase()
+        end
+    end
+
+    local baseDist = math.clamp(self.core.settings.chaseCameraDistance or 15, 8, 26)
+    local camRot, dist, focusPoint
+
+    if self._showcaseActive then
+        self._scShotTimer = self._scShotTimer + dt
+        if self._scShotTimer >= SHOWCASE_SHOT_DURATION then
+            self._scShotTimer = 0
+            self._scOrbitOffset = 0
+            self._scShotIndex = (self._scShotIndex % #SHOWCASE_SHOTS) + 1
+        end
+
+        local shot = SHOWCASE_SHOTS[self._scShotIndex]
+        self._scOrbitOffset = self._scOrbitOffset + shot.yawRate * dt
+        local targetYaw = shot.yawStart + self._scOrbitOffset
+
+        local dollyAlpha = 1 - math.exp(-1.8 * dt)
+        local orbitAlpha = 1 - math.exp(-3.5 * dt)
+
+        self._scYaw = _lerpAngle(self._scYaw, targetYaw, orbitAlpha)
+        self._scPitch = self._scPitch + (shot.pitch - self._scPitch) * dollyAlpha
+        self._scDistMult = self._scDistMult + (shot.distMult - self._scDistMult) * dollyAlpha
+        self._scRoll = self._scRoll + (shot.roll - self._scRoll) * dollyAlpha
+        self._scFov = self._scFov + (shot.fov - self._scFov) * dollyAlpha
+        self._scFocusSide = self._scFocusSide + (shot.focusSide - self._scFocusSide) * dollyAlpha
+        self._scFocusFwd = self._scFocusFwd + (shot.focusFwd - self._scFocusFwd) * dollyAlpha
+
+        camRot = self._chaseRot
+            * CFrame.Angles(0, self._scYaw, 0)
+            * CFrame.Angles(self._scPitch, 0, self._scRoll)
+
+        dist = baseDist * self._scDistMult
+        focusPoint = self._chasePos
+            + self._chaseRot.UpVector * 0.9
+            + self._chaseRot.RightVector * self._scFocusSide
+            + self._chaseRot.LookVector * self._scFocusFwd
+    else
+        if not self._isOrbiting and (os.clock() - self._orbitReleaseTime) >= RECENTER_DELAY then
+            local recenterAlpha = 1 - math.exp(-3.0 * dt)
+            self._orbitYaw = self._orbitYaw * (1 - recenterAlpha)
+            self._orbitPitch = self._orbitPitch * (1 - recenterAlpha)
+            if math.abs(self._orbitYaw) < 0.001 then self._orbitYaw = 0 end
+            if math.abs(self._orbitPitch) < 0.001 then self._orbitPitch = 0 end
+        end
+
+        camRot = self._chaseRot
+            * CFrame.Angles(0, self._orbitYaw, 0)
+            * CFrame.Angles(BASE_PITCH_RAD + self._orbitPitch, 0, 0)
+
+        local targetPull = math.clamp(speed / 180, 0, 1) * 2.0
+        self._smoothSpeedPull = self._smoothSpeedPull + (targetPull - self._smoothSpeedPull) * (1 - math.exp(-4.0 * dt))
+        dist = baseDist + self._smoothSpeedPull
+        focusPoint = self._chasePos + self._chaseRot.UpVector * 0.9
+    end
+
+    local idealCamPos = focusPoint - camRot.LookVector * dist
+
+    local excludes = { handle.root }
+    local char = Players.LocalPlayer and Players.LocalPlayer.Character
+    if char then table.insert(excludes, char) end
+    self._rayParams.FilterDescendantsInstances = excludes
+
+    local finalCamPos = idealCamPos
+    local ray = workspace:Raycast(focusPoint, idealCamPos - focusPoint, self._rayParams)
+    if ray then
+        local hitDist = (ray.Position - focusPoint).Magnitude
+        local safeDist = math.max(3.0, hitDist - 0.6)
+        finalCamPos = focusPoint + (idealCamPos - focusPoint).Unit * safeDist
+    end
+
+    Camera.Focus = CFrame.new(focusPoint)
+    Camera.CFrame = CFrame.lookAt(finalCamPos, focusPoint, camRot.UpVector)
+end
+
+-- ==================== UNIFIED CAMERA UPDATE ====================
+-- ==================== TAB CINEMATIC SHOWCASE ENGINE ====================
+
+-- Gate check: ALL conditions must hold for a cinematic to run.
+-- Returns (allowed, reason).
+function Module:_canShowcase()
+    -- (A) Panel must be open
+    local panel = _G.VX.Modules and _G.VX.Modules.Panel
+    if not panel or not panel.isOpen or not panel:isOpen() then
+        return false, "panel closed"
+    end
+
+    -- (B) Feature enabled
+    if self.core.settings.cinematicTabShowcase == false then
+        return false, "disabled"
+    end
+
+    -- (C) Vehicle state must be a safe, non-driving state
+    local vs = _G.VX.Modules and _G.VX.Modules.VehicleState
+    if vs then
+        local st = vs:getVehicleState()
+        if st ~= "Ready" and st ~= "Idle" then
+            return false, "state:" .. tostring(st)
+        end
+    end
+
+    -- (D) No driver input
+    local input = _G.VX.Modules and _G.VX.Modules.Input
+    if input then
+        if input:isAccelHeld() or input:isBrakeHeld() or input:isBothPedalsHeld() then
+            return false, "input held"
+        end
+    end
+    local thr = self.powertrain and self.powertrain:getSmoothedThrottle() or 0
+    if math.abs(thr) > CINE_INPUT_EPSILON then
+        return false, "throttle"
+    end
+
+    -- (E) Vehicle must be stationary (body + wheel speed)
+    local handle = self.authority and self.authority:getHandle()
+    if not handle or not handle.root then
+        return false, "no handle"
+    end
+    local part = handle.root.PrimaryPart or handle.platform or handle.chassis or handle.seat
+    if part then
+        local vel = part.AssemblyLinearVelocity
+        local bodyMPH = Vector3.new(vel.X, 0, vel.Z).Magnitude * STUDS_TO_MPH
+        if bodyMPH >= CINE_MIN_SPEED_MPH then
+            return false, "moving"
+        end
+    end
+    local wheelMPH = self.drive and self.drive.getWheelSpeed and self.drive:getWheelSpeed() or 0
+    if math.abs(wheelMPH) >= CINE_MIN_SPEED_MPH then
+        return false, "wheels moving"
+    end
+
+    return true, "ok"
+end
+
+-- Request a cinematic for a tab (called on panel.tabChanged).
+function Module:_requestTabCinematic(tab)
+    if not tab then return end
+    local cfg = TAB_CINEMATIC[tab]
+    if not cfg then return end
+
+    -- Debounce rapid re-clicks
+    local now = os.clock()
+    if now - self._cineLastTrigger < CINE_RETRIGGER_GUARD then
+        return
+    end
+    self._cineLastTrigger = now
+
+    local allowed, reason = self:_canShowcase()
+    self._cineGateReason = reason
+    if not allowed then
+        -- If a cinematic is already running for another tab, abort it too.
+        if self._cineActive then
+            self:_abortTabCinematic("gate:" .. tostring(reason))
+        end
+        return
+    end
+
+    self:_startTabCinematic(tab, cfg)
+end
+
+function Module:_startTabCinematic(tab, cfg)
+    self._cineActive = true
+    self._cineTab = tab
+    self._cineCfg = cfg
+    self._cineTime = 0
+    self._cineDuration = math.max(1.5, self.core.settings.cinematicDuration or 4.0)
+    self._cineYaw = cfg.yawStart or 0
+    self._cineFocusSide = cfg.focusSide or 0
+    self._cineFocusFwd = cfg.focusFwd or 0
+    self._cineGateReason = "active"
+    -- Suspend the idle showcase timer while a cinematic runs
+    self._idleTimer = 0
+    self._showcaseActive = false
+end
+
+function Module:_abortTabCinematic(reason)
+    if not self._cineActive then return end
+    self._cineActive = false
+    self._cineTab = nil
+    self._cineCfg = nil
+    self._cineTime = 0
+    self._cineGateReason = reason or "aborted"
+    -- Return control to the chase camera smoothly
+    self._chaseRot = nil
+    self._chasePos = nil
+    self._idleTimer = 0
+    if _G.VX and _G.VX.bus then
+        _G.VX.bus:emit("showcase.request", { tab = nil, accepted = false, reason = self._cineGateReason })
+    end
+end
+
+-- Per-frame cinematic camera update. Returns true if it handled the camera.
+function Module:_updateTabCinematic(dt, handle, carPart)
+    if not self._cineActive then return false end
+
+    -- Re-verify the gate every frame; abort instantly if anything changes.
+    local allowed, reason = self:_canShowcase()
+    if not allowed then
+        self:_abortTabCinematic("gate:" .. tostring(reason))
+        return false
+    end
+
+    self._cineTime = self._cineTime + dt
+    local cfg = self._cineCfg
+    if not cfg then
+        self:_abortTabCinematic("no cfg")
+        return false
+    end
+
+    local T = self._cineTime
+    local D = self._cineDuration
+    if T >= D then
+        self:_abortTabCinematic("complete")
+        return false
+    end
+
+    -- Eased progress 0..1 (smoothstep in/out)
+    local p = math.clamp(T / D, 0, 1)
+    local ease = p * p * (3 - 2 * p)
+
+    -- Yaw sweeps at the tab's rate across the eased progress
+    local yaw = (cfg.yawStart or 0) + (cfg.yawRate or 0.2) * T
+    local pitch = (cfg.pitch or BASE_PITCH_RAD)
+
+    -- Distance: slight pull-in then settle, scaled by distMult
+    local baseDist = self.core.settings.chaseCameraDistance or 15
+    local dist = baseDist * (cfg.distMult or 1.0) * (0.92 + 0.08 * ease)
+
+    -- Focus offset (side / forward) for framing
+    local focusSide = (cfg.focusSide or 0)
+    local focusFwd  = (cfg.focusFwd or 0)
+
+    local carCF = carPart.CFrame
+    local carPos = carCF.Position
+    local carLook = carCF.LookVector
+    local carRight = carCF.RightVector
+
+    -- Orbit position around the car
+    local orbit = CFrame.Angles(0, yaw, 0)
+    local offset = (orbit * CFrame.new(0, 0, dist)).Position
+    offset = offset + Vector3.new(0, dist * math.sin(-pitch), 0)
+
+    local desiredPos = carPos + offset
+
+    -- Look target: car center + configurable framing offset
+    local lookTarget = carPos + carRight * focusSide + carLook * focusFwd + Vector3.new(0, 1.2, 0)
+
+    -- Smooth toward the desired pose (fast enough to feel cinematic, not snappy)
+    local posAlpha = 1 - math.exp(-6.0 * dt)
+    local lookAlpha = 1 - math.exp(-7.0 * dt)
+
+    if not self._cineSmoothPos then
+        self._cineSmoothPos = desiredPos
+        self._cineSmoothLook = lookTarget
+    else
+        self._cineSmoothPos = self._cineSmoothPos:Lerp(desiredPos, posAlpha)
+        self._cineSmoothLook = self._cineSmoothLook:Lerp(lookTarget, lookAlpha)
+    end
+
+    self:_lockCameraType()
+    if self._cineSmoothLook and (self._cineSmoothPos - self._cineSmoothLook).Magnitude > 0.1 then
+        Camera.CFrame = CFrame.lookAt(self._cineSmoothPos, self._cineSmoothLook, Vector3.new(0, 1, 0))
+    end
+
+    -- FOV blend toward the tab's cinematic FOV
+    local targetFov = cfg.fov or DEFAULT_FOV
+    self.currentFOV = self.currentFOV + (targetFov - self.currentFOV) * math.min(4.0 * dt, 1)
+    Camera.FieldOfView = self.currentFOV
+
+    return true
+end
+
+function Module:_updateCamera(dt)
+    if not Camera then Camera = workspace.CurrentCamera end
+    if not Camera then return end
+    if dt > 0.1 then dt = 0.016 end
+
+    local handle = self.authority:getHandle()
+    if not handle or not handle.root then
+        self:_restoreDefaultCamera()
+        return
+    end
+
+    local settings = self.core.settings
+    local cfg = self.core.config.cameraFx
+    local part = handle.root.PrimaryPart or handle.platform or handle.chassis or handle.seat
+    local speed = 0
+    if part then
+        local v = part.AssemblyLinearVelocity
+        speed = Vector3.new(v.X, 0, v.Z).Magnitude * STUDS_TO_MPH
+    end
+
+    -- Tab Cinematic Showcase takes priority over the chase camera while active.
+    local cineHandled = false
+    if self._cineActive and part then
+        cineHandled = self:_updateTabCinematic(dt, handle, part)
+    end
+
+    if not cineHandled then
+        if settings.racingChaseCamera and part then
+            self:_updateChaseCamera(dt, handle, part, speed)
+        else
+            self:_restoreDefaultCamera()
+        end
+    end
+
+    if self._cineActive then
+        -- FOV handled inside _updateTabCinematic
+    elseif self._showcaseActive then
+        self.currentFOV = self._scFov
+        Camera.FieldOfView = self.currentFOV
+    elseif settings.fovDynamicsEnabled then
+        local t = math.clamp(speed / cfg.fovSpeedThreshold, 0, 1)
+        local targetFOV = cfg.fovIdle + t * (cfg.fovMax - cfg.fovIdle)
+        self.currentFOV = self.currentFOV + (targetFOV - self.currentFOV) * math.min(cfg.fovSmoothness * dt, 1)
+        Camera.FieldOfView = self.currentFOV
+    end
+
+    if settings.vehicleShaking and not self._showcaseActive then
+        local rpm = self.powertrain:getRPM()
+        if rpm > cfg.vibRpmMin then
+            local factor = math.clamp((rpm - cfg.vibRpmMin) / (cfg.vibRpmMax - cfg.vibRpmMin), 0, 1)
+            local amp = cfg.vibMaxOffset * factor
+            self.vibPhase = self.vibPhase + dt * (rpm * cfg.vibFreqMultiplier)
+            local ox = math.sin(self.vibPhase * 1.1) * amp
+            local oy = math.cos(self.vibPhase * 1.7) * amp * 0.7
+            local oz = math.sin(self.vibPhase * 0.7) * amp * 0.5
+            Camera.CFrame = Camera.CFrame * CFrame.new(ox, oy, oz)
+        end
+    end
+
+    if self.joltOffset.Magnitude > 0.001 or self.joltVelocity.Magnitude > 0.001 then
+        local stiffness = 120
+        local damping = 18
+        local force = -self.joltOffset * stiffness - self.joltVelocity * damping
+        self.joltVelocity = self.joltVelocity + force * dt
+        self.joltOffset = self.joltOffset + self.joltVelocity * dt
+        Camera.CFrame = Camera.CFrame * CFrame.new(self.joltOffset)
+    end
+
+    self:_updateTilt(dt)
+end
+
+-- ==================== SHIFT SHOCK ====================
+function Module:_onShift(evt)
+    if not self.core.settings.shiftingJolt then return end
+    local cfg = self.core.config.cameraFx
+    local shock
+    if evt.emergency then shock = cfg.shiftEmergency
+    elseif evt.up then shock = cfg.shiftUp
+    else shock = cfg.shiftDown end
+    self.joltVelocity = self.joltVelocity + Vector3.new(0, 0, shock.mag * 18)
+end
+
+-- ==================== BODY TILT ====================
+function Module:_updateTilt(dt)
+    local handle = self.authority:getHandle()
+    if not handle or not handle.tiltWeld or not handle.neutralC0 then return end
+
+    local levelName = self.core.settings.physicsTiltLevel or "Off"
+    local levelCfg = self.core.config.tiltLevels[levelName]
+    if not levelCfg or levelName == "Off" then
+        handle.tiltWeld.C0 = handle.neutralC0
+        return
+    end
+
+    local throttle = self.powertrain:getSmoothedThrottle()
+    local input = _G.VX.Modules and _G.VX.Modules.Input
+    local steer = input and input:getRawSteer() or 0
+
+    local pitch = math.clamp(throttle, -1, 1) * levelCfg.maxX
+    local roll  = math.clamp(steer, -1, 1) * levelCfg.maxZ
+
+    local targetC0 = handle.neutralC0 * CFrame.Angles(pitch, 0, roll)
+    local cur = handle.tiltWeld.C0
+    handle.tiltWeld.C0 = cur:Lerp(targetC0, math.min(dt * 8, 1))
+end
+
+-- ==================== EXHAUST FLAMES ====================
+function Module:fireExhaustFlame()
+    if self.core.settings.backfireEnabled == false then return end
+    local now = os.clock()
+    if now - self.lastFlameTime < 0.03 then return end
+    self.lastFlameTime = now
+
+    local handle = self.authority:getHandle()
+    if not handle then return end
+
+    local emitter = nil
+    if handle.vfxAttach then
+        emitter = handle.vfxAttach:FindFirstChild("fire") or handle.vfxAttach:FindFirstChildWhichIsA("ParticleEmitter")
+    end
+    if not emitter and handle.nitrous then
+        emitter = handle.nitrous:FindFirstChild("fire", true) or handle.nitrous:FindFirstChildWhichIsA("ParticleEmitter", true)
+    end
+    if not emitter and handle.root then
+        emitter = handle.root:FindFirstChild("fire", true)
+    end
+
+    self._flameSeq = self._flameSeq + 1
+    local mySeq = self._flameSeq
+
+    if emitter and emitter:IsA("ParticleEmitter") then
+        emitter.Enabled = true
+        pcall(function() emitter:Emit(math.random(5, 9)) end)
+        task.delay(0.09, function()
+            if self._flameSeq == mySeq and emitter and emitter.Parent then
+                emitter.Enabled = false
+            end
+        end)
+    end
+
+    if _G.VX.Remote and (now - self.lastRemotePulseTime >= 0.03) then
+        self.lastRemotePulseTime = now
+        pcall(function() _G.VX.Remote:fireBoostPulse(0.08) end)
+    end
+end
 
 return Module
