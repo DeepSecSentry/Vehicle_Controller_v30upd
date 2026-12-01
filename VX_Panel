@@ -17,7 +17,7 @@ local UserInputService = game:GetService("UserInputService")
 local Module = VX.Framework.Module.new({
     Name = "Panel",
     Dependencies = { "Core", "Profiles", "Powertrain", "DriveSystem", "Chassis", "UI" },
-    Version = "3.4.5",
+    Version = "3.4.6",
 })
 
 local GT3 = {
@@ -170,7 +170,6 @@ function Module:Init(deps)
     self.ui = deps.UI
     _G.VX.Panel = self
 
-    -- Self-healing fallback schemas so UI Visibility toggles always appear even if Core was cached
     local R = _G.VX.registry
     local fallbackDefs = {
         { "hideDashboard",    "Hide Dashboard" },
@@ -250,10 +249,25 @@ function Module:setHidden(hidden)
     if self._gui then
         self._gui.Enabled = not hidden
     end
+    if _G.VX and _G.VX.bus then
+        if hidden or not self._isOpen then
+            _G.VX.bus:emit("panel.closed", {})
+        else
+            _G.VX.bus:emit("panel.opened", { tab = self._activeTab })
+        end
+    end
 end
 
 function Module:isOpen()
-    return self._isOpen
+    return self._isOpen == true
+end
+
+function Module:isVisible()
+    return self._isOpen == true and self._gui ~= nil and self._gui.Enabled == true
+end
+
+function Module:getActiveTab()
+    return self._activeTab
 end
 
 function Module:_refreshAllRows()
@@ -523,9 +537,6 @@ function Module:open()
     if not self._panel then return end
     self._isOpen = true
     self._panel.Visible = true
-    if _G.VX and _G.VX.bus then
-        _G.VX.bus:emit("panel.tabChanged", { tab = self._activeTab, previous = nil, panelOpen = true })
-    end
     if self._slideInSound then pcall(function() self._slideInSound:Play() end) end
     TweenService:Create(self._panel, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
         Position = UDim2.new(0, 14, 0.5, 0),
@@ -535,15 +546,18 @@ function Module:open()
             Position = UDim2.new(0, 388, 0.5, 0),
         }):Play()
     end
+    if _G.VX and _G.VX.bus and self:isVisible() then
+        _G.VX.bus:emit("panel.opened", { tab = self._activeTab })
+    end
 end
 
 function Module:close()
     if not self._panel then return end
     self._isOpen = false
+    if self._slideOutSound then pcall(function() self._slideOutSound:Play() end) end
     if _G.VX and _G.VX.bus then
         _G.VX.bus:emit("panel.closed", {})
     end
-    if self._slideOutSound then pcall(function() self._slideOutSound:Play() end) end
     local tw = TweenService:Create(self._panel, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
         Position = UDim2.new(0, -388, 0.5, 0),
     })
@@ -566,11 +580,7 @@ end
 
 function Module:_switchTab(tabName)
     self:_clearTabConns()
-    local prevTab = self._activeTab
     self._activeTab = tabName
-    if self._isOpen and _G.VX and _G.VX.bus then
-        _G.VX.bus:emit("panel.tabChanged", { tab = tabName, previous = prevTab, panelOpen = true })
-    end
     self._rowUpdaters = {}
     self._profileCards = {}
     self._sysInfoLbl = nil
@@ -601,6 +611,10 @@ function Module:_switchTab(tabName)
         self:_buildControls()
     elseif tabName == "Lights" then
         self:_buildLights()
+    end
+
+    if _G.VX and _G.VX.bus then
+        _G.VX.bus:emit("panel.tabChanged", { tab = tabName })
     end
 end
 
@@ -1096,6 +1110,9 @@ function Module:heartbeat()
 end
 
 function Module:Stop()
+    if _G.VX and _G.VX.bus then
+        _G.VX.bus:emit("panel.closed", {})
+    end
     self:_clearConns()
     if self._slideInSound then pcall(function() self._slideInSound:Destroy() end); self._slideInSound = nil end
     if self._slideOutSound then pcall(function() self._slideOutSound:Destroy() end); self._slideOutSound = nil end
