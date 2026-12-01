@@ -1,11 +1,11 @@
 --[[
-    VX_Visuals v3.3.0
-    - Full Camera Takeover: Enforces CameraType.Scriptable (blocks Roblox/Brookhaven seat cam overrides),
-      sets Camera.Focus on the car, velocity-smoothed sub-frame interpolation (zero 60Hz jitter),
-      low -6 deg centered 3-axis chase cam, touch/right-click look-around (2s auto-return),
-      15s idle 4-shot showcase, unified FOV / RPM vibration / shift & launch jolts
-    - Remote Blocker: Disables incoming OnClientEvent handlers on CleanLazyLoadModel & LazyLoadModelToClient
-      (and restores them cleanly on Stop())
+    VX_Visuals v3.4.0
+    - Panel Tab Cinematic Showcase: Active ONLY when VX_Panel is open & visible AND car is stationary.
+      Works whether RacingChaseCamera is ON or OFF; smoothly shifts car to the right beside the left panel
+      and glides cleanly between tailored cinematic angles per tab (Dynamics, Physics, Audio, Engine, Controls, Lights).
+    - Full Camera Takeover: Enforces Scriptable, Camera.Focus, sub-frame prediction, low -6 deg centered
+      3-axis chase cam, touch/right-click look-around (2s return), 15s idle showcase, FOV/shake/jolts.
+    - Remote Blocker: Disables incoming OnClientEvent handlers on CleanLazyLoadModel & LazyLoadModelToClient.
 ]]
 
 local VX = _G.VX
@@ -20,12 +20,12 @@ local Camera            = workspace.CurrentCamera
 local Module = VX.Framework.Module.new({
     Name = "Visuals",
     Dependencies = { "Core", "Authority", "Powertrain", "DriveSystem" },
-    Version = "3.3.0",
+    Version = "3.4.0",
 })
 
 local STUDS_TO_MPH = 0.626
-local DEFAULT_FOV  = 80
-local BASE_PITCH_RAD = -math.rad(10)
+local DEFAULT_FOV  = 70
+local BASE_PITCH_RAD = -math.rad(6)
 local RECENTER_DELAY = 2.0
 local IDLE_SHOWCASE_DELAY = 15.0
 local SHOWCASE_SHOT_DURATION = 6.5
@@ -42,48 +42,15 @@ local SHOWCASE_SHOTS = {
     { yawStart = -1.20, yawRate = 0.16, pitch = -math.rad(20), distMult = 1.18, roll = 0.0,            fov = 68, focusSide = 0.0, focusFwd = 0.0 },
 }
 
--- ==================== TAB CINEMATIC SHOWCASE ====================
--- Per-tab cinematic camera definitions. Each entry drives a short, tab-themed
--- orbit of the stationary car. Fields mirror SHOWCASE_SHOTS for reuse of the
--- same camera math (yaw/pitch/dist/roll/fov/focus).
-local TAB_CINEMATIC = {
-    Dynamics = {
-        yawStart = 0.55,  yawRate = 0.42, pitch = -math.rad(5),  distMult = 0.82,
-        roll = math.rad(4.0),  fov = 60, focusSide = 0.0, focusFwd = 0.6,
-        label = "Cornering Poise",
-    },
-    Physics = {
-        yawStart = 2.10,  yawRate = 0.30, pitch = -math.rad(22), distMult = 1.05,
-        roll = 0.0,            fov = 66, focusSide = 0.0, focusFwd = 0.0,
-        label = "Chassis Teardown",
-    },
-    Audio = {
-        yawStart = 3.05,  yawRate = 0.26, pitch = -math.rad(9),  distMult = 0.70,
-        roll = math.rad(-2.5), fov = 58, focusSide = 0.0, focusFwd = -0.8,
-        label = "Engine Bay",
-    },
-    Engine = {
-        yawStart = 3.35,  yawRate = 0.34, pitch = -math.rad(4),  distMult = 0.80,
-        roll = math.rad(2.0),  fov = 56, focusSide = 0.0, focusFwd = -0.7,
-        label = "Power Shot",
-    },
-    Controls = {
-        yawStart = 0.15,  yawRate = 0.20, pitch = -math.rad(2),  distMult = 0.62,
-        roll = 0.0,            fov = 64, focusSide = 0.3, focusFwd = 1.2,
-        label = "Driver's View",
-    },
-    Lights = {
-        yawStart = 0.0,   yawRate = 0.24, pitch = -math.rad(7),  distMult = 0.95,
-        roll = 0.0,            fov = 52, focusSide = 0.0, focusFwd = 0.9,
-        label = "Light Reveal",
-    },
+-- Tailored cinematic camera shot for each VX_Panel tab (yaw=0 behind car, yaw=pi front headlights)
+local TAB_SHOTS = {
+    Dynamics = { yaw = 2.25,  swayAmp = 0.14, swayFreq = 0.45, pitch = -math.rad(4),  distMult = 0.84, roll = math.rad(2.0),  fov = 60, rightShift = 2.0 },
+    Physics  = { yaw = 1.48,  swayAmp = 0.16, swayFreq = 0.40, pitch = -math.rad(2),  distMult = 0.90, roll = 0.0,            fov = 64, rightShift = 2.2 },
+    Audio    = { yaw = 0.42,  swayAmp = 0.12, swayFreq = 0.50, pitch = -math.rad(4),  distMult = 0.74, roll = math.rad(-1.5), fov = 56, rightShift = 1.8 },
+    Engine   = { yaw = -2.35, swayAmp = 0.16, swayFreq = 0.42, pitch = -math.rad(7),  distMult = 0.84, roll = math.rad(3.0),  fov = 60, rightShift = 2.0 },
+    Controls = { yaw = 0.18,  swayAmp = 0.06, swayFreq = 0.35, pitch = -math.rad(9),  distMult = 1.02, roll = 0.0,            fov = 70, rightShift = 1.8 },
+    Lights   = { yaw = 3.02,  swayAmp = 0.15, swayFreq = 0.45, pitch = -math.rad(4),  distMult = 0.82, roll = 0.0,            fov = 62, rightShift = 1.8 },
 }
-
--- Cinematic timing / gating constants
-local CINE_MIN_SPEED_MPH   = 1.0    -- below this = stationary
-local CINE_STATIONARY_HOLD = 0.5    -- seconds stationary before a cinematic may fire
-local CINE_RETRIGGER_GUARD = 0.3    -- ignore rapid re-clicks within this window
-local CINE_INPUT_EPSILON   = 0.05   -- smoothed throttle magnitude treated as "no input"
 
 local function _wrapAngle(a)
     return ((a + math.pi) % (2 * math.pi)) - math.pi
@@ -121,7 +88,19 @@ function Module:Construct()
     self._orbitTouch = nil
     self._orbitReleaseTime = 0
 
-    -- Idle Showcase state
+    -- Panel Tab Showcase state
+    self._panelOpen = false
+    self._activePanelTab = "Dynamics"
+    self._tabShowcaseActive = false
+    self._tabClock = 0
+    self._tabYaw = 0
+    self._tabPitch = BASE_PITCH_RAD
+    self._tabDistMult = 1.0
+    self._tabRoll = 0
+    self._tabFov = DEFAULT_FOV
+    self._tabRightShift = 0
+
+    -- 15s Idle Showcase state
     self._idleTimer = 0
     self._showcaseActive = false
     self._scShotIndex = 1
@@ -134,19 +113,6 @@ function Module:Construct()
     self._scFov = DEFAULT_FOV
     self._scFocusSide = 0
     self._scFocusFwd = 0
-
-    -- Tab Cinematic Showcase state
-    self._cineActive = false
-    self._cineTab = nil
-    self._cineTime = 0
-    self._cineDuration = 4.0
-    self._cineCfg = nil
-    self._cineYaw = 0
-    self._cineFocusSide = 0
-    self._cineFocusFwd = 0
-    self._cineGateReason = "idle"
-    self._cineLastTrigger = 0
-    self._stationarySince = nil
 
     -- Lazy-load remote blocker state
     self._lazyBlockActive = false
@@ -183,6 +149,19 @@ function Module:Start()
         end
     end))
 
+    self:_trackConn(_G.VX.bus:on("panel.opened", function(evt)
+        self._panelOpen = true
+        if evt and evt.tab then self._activePanelTab = evt.tab end
+    end))
+
+    self:_trackConn(_G.VX.bus:on("panel.closed", function()
+        self._panelOpen = false
+    end))
+
+    self:_trackConn(_G.VX.bus:on("panel.tabChanged", function(evt)
+        if evt and evt.tab then self._activePanelTab = evt.tab end
+    end))
+
     self:_trackConn(_G.VX.bus:on("vehicle.shift", function(evt)
         self:_onShift(evt)
     end))
@@ -204,20 +183,9 @@ function Module:Start()
     end))
 
     self:_trackConn(_G.VX.bus:on("settings.changed", function(evt)
-        if evt and evt.path == "racingChaseCamera" and evt.new == false then
+        if evt and evt.path == "racingChaseCamera" and evt.new == false and not self._tabShowcaseActive then
             self:_restoreDefaultCamera()
         end
-    end))
-
-    -- Tab Cinematic Showcase triggers (from VX_Panel)
-    self:_trackConn(_G.VX.bus:on("panel.tabChanged", function(evt)
-        if evt and evt.panelOpen then
-            self:_requestTabCinematic(evt.tab)
-        end
-    end))
-
-    self:_trackConn(_G.VX.bus:on("panel.closed", function()
-        self:_abortTabCinematic("panel closed")
     end))
 
     self:_trackConn(UserInputService.InputBegan:Connect(function(input, gp)
@@ -226,10 +194,12 @@ function Module:Start()
             self._orbitTouch = input
             self._isOrbiting = true
             self._idleTimer = 0
+            if self._tabShowcaseActive then self:_exitTabShowcase(true) end
             if self._showcaseActive then self:_exitShowcase() end
         elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
             self._isOrbiting = true
             self._idleTimer = 0
+            if self._tabShowcaseActive then self:_exitTabShowcase(true) end
             if self._showcaseActive then self:_exitShowcase() end
         end
     end))
@@ -269,9 +239,6 @@ function Module:Start()
 end
 
 function Module:Stop()
-    self:_abortTabCinematic("stop")
-    self._cineSmoothPos = nil
-    self._cineSmoothLook = nil
     self:_unbindCamera()
     self:_stopLazyLoadBlocker()
     for _, c in ipairs(self._conns) do
@@ -298,20 +265,15 @@ function Module:_registerDiagnostics()
         }, "Visuals")
         D.register("visuals.chaseCam", {
             fn = function()
-                local status = self._showcaseActive and "SHOWCASE" or (self._chaseActive and "ON" or "OFF")
+                local status = self._tabShowcaseActive and ("TAB:" .. tostring(self._activePanelTab))
+                    or (self._showcaseActive and "IDLE_SHOWCASE"
+                    or (self._chaseActive and "ON" or "OFF"))
                 return { value = status, unit = "", status = "normal" }
             end,
             category = "Visuals",
         }, "Visuals")
         D.register("visuals.lazyBlocked", {
             fn = function() return { value = self._blockedRemoteCount, unit = "conns", status = "normal" } end,
-            category = "Visuals",
-        }, "Visuals")
-        D.register("visuals.cinematic", {
-            fn = function()
-                local status = self._cineActive and ("ACTIVE:" .. tostring(self._cineTab)) or ("idle:" .. tostring(self._cineGateReason))
-                return { value = status, unit = "", status = "normal" }
-            end,
             category = "Visuals",
         }, "Visuals")
     end)
@@ -397,6 +359,7 @@ end
 function Module:_restoreDefaultCamera()
     local wasActive = self._chaseActive
     self._chaseActive = false
+    self._tabShowcaseActive = false
     self._showcaseActive = false
     self._idleTimer = 0
     self._chaseRot = nil
@@ -417,6 +380,7 @@ function Module:_restoreDefaultCamera()
     if not wasActive then return end
     if not Camera then Camera = workspace.CurrentCamera end
     if Camera then
+        Camera.FieldOfView = DEFAULT_FOV
         Camera.CameraType = Enum.CameraType.Custom
         local player = Players.LocalPlayer
         local char = player and player.Character
@@ -443,6 +407,7 @@ function Module:_bindCamera()
     self._orbitTouch = nil
     self._idleTimer = 0
     self._showcaseActive = false
+    self._tabShowcaseActive = false
 
     RunService:BindToRenderStep("VX_Camera", Enum.RenderPriority.Camera.Value + 10, function(dt)
         pcall(function() self:_updateCamera(dt) end)
@@ -451,7 +416,6 @@ function Module:_bindCamera()
 end
 
 function Module:_unbindCamera()
-    if self._cineActive then self:_abortTabCinematic("unbind") end
     if not self._renderBound then return end
     self._renderBound = false
     pcall(function() RunService:UnbindFromRenderStep("VX_Camera") end)
@@ -469,7 +433,29 @@ function Module:_unbindCamera()
     print("[VX] Visuals camera unbound")
 end
 
--- ==================== IDLE SHOWCASE TRANSITIONS ====================
+-- ==================== TAB & IDLE SHOWCASE TRANSITIONS ====================
+function Module:_enterTabShowcase()
+    self._tabShowcaseActive = true
+    self._showcaseActive = false
+    self._idleTimer = 0
+    self._tabClock = 0
+    self._tabYaw = self._orbitYaw
+    self._tabPitch = BASE_PITCH_RAD + self._orbitPitch
+    self._tabDistMult = 1.0
+    self._tabRoll = 0
+    self._tabFov = self.currentFOV or DEFAULT_FOV
+    self._tabRightShift = 0
+end
+
+function Module:_exitTabShowcase(fromOrbit)
+    if not self._tabShowcaseActive then return end
+    self._tabShowcaseActive = false
+    self._orbitYaw = _wrapAngle(self._tabYaw)
+    self._orbitPitch = math.clamp(self._tabPitch - BASE_PITCH_RAD, -0.55, 0.35)
+    self._orbitReleaseTime = fromOrbit and os.clock() or (os.clock() - RECENTER_DELAY)
+    self.currentFOV = self._tabFov
+end
+
 function Module:_enterShowcase()
     self._showcaseActive = true
     self._scShotIndex = 1
@@ -494,8 +480,8 @@ function Module:_exitShowcase()
     self.currentFOV = self._scFov
 end
 
--- ==================== FULL-TAKEOVER 3-AXIS RACING CHASE + SHOWCASE CAMERA ====================
-function Module:_updateChaseCamera(dt, handle, carPart, speed)
+-- ==================== FULL-TAKEOVER 3-AXIS CAMERA SOLVER ====================
+function Module:_updateTakeoverCamera(dt, handle, carPart, speed, isStationary, wantTabShowcase, wantChaseCam)
     if not Camera then return end
     self._chaseActive = true
     self:_lockCameraType()
@@ -505,8 +491,6 @@ function Module:_updateChaseCamera(dt, handle, carPart, speed)
     local carUp = carCF.UpVector
     local vel = carPart.AssemblyLinearVelocity
     local velMag = vel.Magnitude
-
-    -- Sub-frame velocity prediction smooths 60Hz physics steps across 60-144Hz render frames
     local predictedPos = carCF.Position + vel * math.min(dt * 0.5, 0.012)
 
     local desiredLook = carLook
@@ -552,30 +536,57 @@ function Module:_updateChaseCamera(dt, handle, carPart, speed)
         self._chasePos = self._chasePos:Lerp(predictedPos, posAlpha)
     end
 
-    local input = _G.VX.Modules and _G.VX.Modules.Input
-    local rawThr = input and input:getRawThrottle() or 0
-    local rawStr = input and input:getRawSteer() or 0
-    local launchState = self.powertrain and self.powertrain:getLaunchState() or "idle"
-    local twostep = self.powertrain and self.powertrain:isTwostepActive() or false
-    local isStationary = (speed < 2.0) and (math.abs(rawThr) < 0.05) and (math.abs(rawStr) < 0.05)
-        and (launchState == "idle") and (not twostep) and (not self._isOrbiting)
-
-    if isStationary then
-        self._idleTimer = self._idleTimer + dt
-        if self._idleTimer >= IDLE_SHOWCASE_DELAY and not self._showcaseActive then
-            self:_enterShowcase()
+    -- State transitions between Tab Showcase, Idle Showcase, and Standard Chase
+    if wantTabShowcase then
+        if not self._tabShowcaseActive then
+            if self._showcaseActive then self:_exitShowcase() end
+            self:_enterTabShowcase()
         end
     else
-        self._idleTimer = 0
-        if self._showcaseActive then
-            self:_exitShowcase()
+        if self._tabShowcaseActive then
+            self:_exitTabShowcase(self._isOrbiting)
+        end
+        if wantChaseCam then
+            if isStationary then
+                self._idleTimer = self._idleTimer + dt
+                if self._idleTimer >= IDLE_SHOWCASE_DELAY and not self._showcaseActive then
+                    self:_enterShowcase()
+                end
+            else
+                self._idleTimer = 0
+                if self._showcaseActive then
+                    self:_exitShowcase()
+                end
+            end
         end
     end
 
     local baseDist = math.clamp(self.core.settings.chaseCameraDistance or 15, 8, 26)
     local camRot, dist, focusPoint
 
-    if self._showcaseActive then
+    if self._tabShowcaseActive then
+        local shot = TAB_SHOTS[self._activePanelTab] or TAB_SHOTS.Dynamics
+        self._tabClock = self._tabClock + dt
+        local sway = math.sin(self._tabClock * shot.swayFreq * math.pi * 2) * shot.swayAmp
+        local targetYaw = shot.yaw + sway
+
+        local tabAlpha = 1 - math.exp(-2.6 * dt)
+        self._tabYaw = _lerpAngle(self._tabYaw, targetYaw, tabAlpha)
+        self._tabPitch = self._tabPitch + (shot.pitch - self._tabPitch) * tabAlpha
+        self._tabDistMult = self._tabDistMult + (shot.distMult - self._tabDistMult) * tabAlpha
+        self._tabRoll = self._tabRoll + (shot.roll - self._tabRoll) * tabAlpha
+        self._tabFov = self._tabFov + (shot.fov - self._tabFov) * tabAlpha
+        self._tabRightShift = self._tabRightShift + (shot.rightShift - self._tabRightShift) * tabAlpha
+
+        camRot = self._chaseRot
+            * CFrame.Angles(0, self._tabYaw, 0)
+            * CFrame.Angles(self._tabPitch, 0, self._tabRoll)
+
+        dist = baseDist * self._tabDistMult
+        -- Shift focus left in camera space so the car frames cleanly to the right of the left VX_Panel
+        focusPoint = self._chasePos + self._chaseRot.UpVector * 0.9 - camRot.RightVector * self._tabRightShift
+
+    elseif self._showcaseActive then
         self._scShotTimer = self._scShotTimer + dt
         if self._scShotTimer >= SHOWCASE_SHOT_DURATION then
             self._scShotTimer = 0
@@ -607,6 +618,7 @@ function Module:_updateChaseCamera(dt, handle, carPart, speed)
             + self._chaseRot.UpVector * 0.9
             + self._chaseRot.RightVector * self._scFocusSide
             + self._chaseRot.LookVector * self._scFocusFwd
+
     else
         if not self._isOrbiting and (os.clock() - self._orbitReleaseTime) >= RECENTER_DELAY then
             local recenterAlpha = 1 - math.exp(-3.0 * dt)
@@ -646,202 +658,6 @@ function Module:_updateChaseCamera(dt, handle, carPart, speed)
 end
 
 -- ==================== UNIFIED CAMERA UPDATE ====================
--- ==================== TAB CINEMATIC SHOWCASE ENGINE ====================
-
--- Gate check: ALL conditions must hold for a cinematic to run.
--- Returns (allowed, reason).
-function Module:_canShowcase()
-    -- (A) Panel must be open
-    local panel = _G.VX.Modules and _G.VX.Modules.Panel
-    if not panel or not panel.isOpen or not panel:isOpen() then
-        return false, "panel closed"
-    end
-
-    -- (B) Feature enabled
-    if self.core.settings.cinematicTabShowcase == false then
-        return false, "disabled"
-    end
-
-    -- (C) Vehicle state must be a safe, non-driving state
-    local vs = _G.VX.Modules and _G.VX.Modules.VehicleState
-    if vs then
-        local st = vs:getVehicleState()
-        if st ~= "Ready" and st ~= "Idle" then
-            return false, "state:" .. tostring(st)
-        end
-    end
-
-    -- (D) No driver input
-    local input = _G.VX.Modules and _G.VX.Modules.Input
-    if input then
-        if input:isAccelHeld() or input:isBrakeHeld() or input:isBothPedalsHeld() then
-            return false, "input held"
-        end
-    end
-    local thr = self.powertrain and self.powertrain:getSmoothedThrottle() or 0
-    if math.abs(thr) > CINE_INPUT_EPSILON then
-        return false, "throttle"
-    end
-
-    -- (E) Vehicle must be stationary (body + wheel speed)
-    local handle = self.authority and self.authority:getHandle()
-    if not handle or not handle.root then
-        return false, "no handle"
-    end
-    local part = handle.root.PrimaryPart or handle.platform or handle.chassis or handle.seat
-    if part then
-        local vel = part.AssemblyLinearVelocity
-        local bodyMPH = Vector3.new(vel.X, 0, vel.Z).Magnitude * STUDS_TO_MPH
-        if bodyMPH >= CINE_MIN_SPEED_MPH then
-            return false, "moving"
-        end
-    end
-    local wheelMPH = self.drive and self.drive.getWheelSpeed and self.drive:getWheelSpeed() or 0
-    if math.abs(wheelMPH) >= CINE_MIN_SPEED_MPH then
-        return false, "wheels moving"
-    end
-
-    return true, "ok"
-end
-
--- Request a cinematic for a tab (called on panel.tabChanged).
-function Module:_requestTabCinematic(tab)
-    if not tab then return end
-    local cfg = TAB_CINEMATIC[tab]
-    if not cfg then return end
-
-    -- Debounce rapid re-clicks
-    local now = os.clock()
-    if now - self._cineLastTrigger < CINE_RETRIGGER_GUARD then
-        return
-    end
-    self._cineLastTrigger = now
-
-    local allowed, reason = self:_canShowcase()
-    self._cineGateReason = reason
-    if not allowed then
-        -- If a cinematic is already running for another tab, abort it too.
-        if self._cineActive then
-            self:_abortTabCinematic("gate:" .. tostring(reason))
-        end
-        return
-    end
-
-    self:_startTabCinematic(tab, cfg)
-end
-
-function Module:_startTabCinematic(tab, cfg)
-    self._cineActive = true
-    self._cineTab = tab
-    self._cineCfg = cfg
-    self._cineTime = 0
-    self._cineDuration = math.max(1.5, self.core.settings.cinematicDuration or 4.0)
-    self._cineYaw = cfg.yawStart or 0
-    self._cineFocusSide = cfg.focusSide or 0
-    self._cineFocusFwd = cfg.focusFwd or 0
-    self._cineGateReason = "active"
-    -- Suspend the idle showcase timer while a cinematic runs
-    self._idleTimer = 0
-    self._showcaseActive = false
-end
-
-function Module:_abortTabCinematic(reason)
-    if not self._cineActive then return end
-    self._cineActive = false
-    self._cineTab = nil
-    self._cineCfg = nil
-    self._cineTime = 0
-    self._cineGateReason = reason or "aborted"
-    -- Return control to the chase camera smoothly
-    self._chaseRot = nil
-    self._chasePos = nil
-    self._idleTimer = 0
-    if _G.VX and _G.VX.bus then
-        _G.VX.bus:emit("showcase.request", { tab = nil, accepted = false, reason = self._cineGateReason })
-    end
-end
-
--- Per-frame cinematic camera update. Returns true if it handled the camera.
-function Module:_updateTabCinematic(dt, handle, carPart)
-    if not self._cineActive then return false end
-
-    -- Re-verify the gate every frame; abort instantly if anything changes.
-    local allowed, reason = self:_canShowcase()
-    if not allowed then
-        self:_abortTabCinematic("gate:" .. tostring(reason))
-        return false
-    end
-
-    self._cineTime = self._cineTime + dt
-    local cfg = self._cineCfg
-    if not cfg then
-        self:_abortTabCinematic("no cfg")
-        return false
-    end
-
-    local T = self._cineTime
-    local D = self._cineDuration
-    if T >= D then
-        self:_abortTabCinematic("complete")
-        return false
-    end
-
-    -- Eased progress 0..1 (smoothstep in/out)
-    local p = math.clamp(T / D, 0, 1)
-    local ease = p * p * (3 - 2 * p)
-
-    -- Yaw sweeps at the tab's rate across the eased progress
-    local yaw = (cfg.yawStart or 0) + (cfg.yawRate or 0.2) * T
-    local pitch = (cfg.pitch or BASE_PITCH_RAD)
-
-    -- Distance: slight pull-in then settle, scaled by distMult
-    local baseDist = self.core.settings.chaseCameraDistance or 15
-    local dist = baseDist * (cfg.distMult or 1.0) * (0.92 + 0.08 * ease)
-
-    -- Focus offset (side / forward) for framing
-    local focusSide = (cfg.focusSide or 0)
-    local focusFwd  = (cfg.focusFwd or 0)
-
-    local carCF = carPart.CFrame
-    local carPos = carCF.Position
-    local carLook = carCF.LookVector
-    local carRight = carCF.RightVector
-
-    -- Orbit position around the car
-    local orbit = CFrame.Angles(0, yaw, 0)
-    local offset = (orbit * CFrame.new(0, 0, dist)).Position
-    offset = offset + Vector3.new(0, dist * math.sin(-pitch), 0)
-
-    local desiredPos = carPos + offset
-
-    -- Look target: car center + configurable framing offset
-    local lookTarget = carPos + carRight * focusSide + carLook * focusFwd + Vector3.new(0, 1.2, 0)
-
-    -- Smooth toward the desired pose (fast enough to feel cinematic, not snappy)
-    local posAlpha = 1 - math.exp(-6.0 * dt)
-    local lookAlpha = 1 - math.exp(-7.0 * dt)
-
-    if not self._cineSmoothPos then
-        self._cineSmoothPos = desiredPos
-        self._cineSmoothLook = lookTarget
-    else
-        self._cineSmoothPos = self._cineSmoothPos:Lerp(desiredPos, posAlpha)
-        self._cineSmoothLook = self._cineSmoothLook:Lerp(lookTarget, lookAlpha)
-    end
-
-    self:_lockCameraType()
-    if self._cineSmoothLook and (self._cineSmoothPos - self._cineSmoothLook).Magnitude > 0.1 then
-        Camera.CFrame = CFrame.lookAt(self._cineSmoothPos, self._cineSmoothLook, Vector3.new(0, 1, 0))
-    end
-
-    -- FOV blend toward the tab's cinematic FOV
-    local targetFov = cfg.fov or DEFAULT_FOV
-    self.currentFOV = self.currentFOV + (targetFov - self.currentFOV) * math.min(4.0 * dt, 1)
-    Camera.FieldOfView = self.currentFOV
-
-    return true
-end
-
 function Module:_updateCamera(dt)
     if not Camera then Camera = workspace.CurrentCamera end
     if not Camera then return end
@@ -862,22 +678,43 @@ function Module:_updateCamera(dt)
         speed = Vector3.new(v.X, 0, v.Z).Magnitude * STUDS_TO_MPH
     end
 
-    -- Tab Cinematic Showcase takes priority over the chase camera while active.
-    local cineHandled = false
-    if self._cineActive and part then
-        cineHandled = self:_updateTabCinematic(dt, handle, part)
-    end
-
-    if not cineHandled then
-        if settings.racingChaseCamera and part then
-            self:_updateChaseCamera(dt, handle, part, speed)
-        else
-            self:_restoreDefaultCamera()
+    -- Check Panel visibility safely
+    local panel = _G.VX.Panel
+    local panelVisible = false
+    if panel then
+        if panel.isVisible then
+            panelVisible = panel:isVisible()
+        elseif panel.isOpen then
+            panelVisible = panel:isOpen() and panel._gui ~= nil and panel._gui.Enabled == true
+        end
+        if panel.getActiveTab then
+            self._activePanelTab = panel:getActiveTab()
         end
     end
 
-    if self._cineActive then
-        -- FOV handled inside _updateTabCinematic
+    local input = _G.VX.Modules and _G.VX.Modules.Input
+    local rawThr = input and input:getRawThrottle() or 0
+    local rawStr = input and input:getRawSteer() or 0
+    local launchState = self.powertrain and self.powertrain:getLaunchState() or "idle"
+    local twostep = self.powertrain and self.powertrain:isTwostepActive() or false
+    local isStationary = (speed < 2.0) and (math.abs(rawThr) < 0.05) and (math.abs(rawStr) < 0.05)
+        and (launchState == "idle") and (not twostep) and (not self._isOrbiting)
+
+    local recentlyOrbited = (not self._isOrbiting) and ((os.clock() - self._orbitReleaseTime) < RECENTER_DELAY)
+        and (math.abs(self._orbitYaw) > 0.02 or math.abs(self._orbitPitch) > 0.02)
+
+    local wantTabShowcase = panelVisible and isStationary and not recentlyOrbited
+    local wantChaseCam = (settings.racingChaseCamera == true)
+
+    if part and (wantTabShowcase or wantChaseCam) then
+        self:_updateTakeoverCamera(dt, handle, part, speed, isStationary, wantTabShowcase, wantChaseCam)
+    else
+        self:_restoreDefaultCamera()
+    end
+
+    if self._tabShowcaseActive then
+        self.currentFOV = self._tabFov
+        Camera.FieldOfView = self.currentFOV
     elseif self._showcaseActive then
         self.currentFOV = self._scFov
         Camera.FieldOfView = self.currentFOV
@@ -888,7 +725,7 @@ function Module:_updateCamera(dt)
         Camera.FieldOfView = self.currentFOV
     end
 
-    if settings.vehicleShaking and not self._showcaseActive then
+    if settings.vehicleShaking and not self._showcaseActive and not self._tabShowcaseActive then
         local rpm = self.powertrain:getRPM()
         if rpm > cfg.vibRpmMin then
             local factor = math.clamp((rpm - cfg.vibRpmMin) / (cfg.vibRpmMax - cfg.vibRpmMin), 0, 1)
