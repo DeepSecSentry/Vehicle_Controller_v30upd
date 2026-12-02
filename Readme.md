@@ -6,6 +6,8 @@ Powered by a self-healing microkernel (`VX_Kernel`) with live hot-reloading, ada
 
 ---
 
+[![Reviewed on ScriptBlox](https://scriptblox.com/badge/Brookhaven-RP-BROOKHAVEN-VEHICLE-CONTROLLER-V17-108803)](https://scriptblox.com/script/Brookhaven-RP-BROOKHAVEN-VEHICLE-CONTROLLER-V17-108803)
+
 ## Quick Execute
 
 Copy and execute this in your Roblox executor while in-game, then sit in any vehicle:
